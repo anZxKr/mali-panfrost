@@ -39,6 +39,9 @@
 #include "egl_dri2.h"
 #include "platform_x11_dri3.h"
 
+#include "dri_drawable.h"
+#include "dri_screen.h"
+#include "pipe/p_screen.h"
 #include "loader.h"
 #include "x11_dri3.h"
 #include "loader_dri3_helper.h"
@@ -97,8 +100,21 @@ egl_dri3_flush_drawable(struct loader_dri3_drawable *draw, unsigned flags)
 {
    struct dri3_egl_surface *dri3_surf = loader_drawable_to_egl_surface(draw);
    _EGLDisplay *disp = dri3_surf->surf.base.Resource.Display;
+   struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
 
    dri2_flush_drawable_for_swapbuffers(disp, &dri3_surf->surf.base);
+
+   /* kbase dma-bufs (dma-heap/ION) have no kernel dma_resv fence for Xorg,
+    * so wait for the submitted GPU work before PresentPixmap. */
+   if (dri2_dpy->fd_render_gpu >= 0 && loader_fd_is_kbase(dri2_dpy->fd_render_gpu)) {
+      struct dri_drawable *dri_draw = draw->dri_drawable;
+      if (dri_draw && dri_draw->throttle_fence && dri_draw->screen) {
+         struct pipe_screen *pscreen = dri_draw->screen->base.screen;
+         pscreen->fence_finish(pscreen, NULL, dri_draw->throttle_fence,
+                               OS_TIMEOUT_INFINITE);
+         pscreen->fence_reference(pscreen, &dri_draw->throttle_fence, NULL);
+      }
+   }
 }
 
 static const struct loader_dri3_vtable egl_dri3_vtable = {
@@ -526,22 +542,33 @@ struct dri2_egl_display_vtbl dri3_x11_display_vtbl = {
 bool
 dri3_x11_connect(struct dri2_egl_display *dri2_dpy, bool swrast)
 {
-   dri2_dpy->fd_render_gpu =
-      x11_dri3_open(dri2_dpy->conn, dri2_dpy->screen->root, 0);
-   if (dri2_dpy->fd_render_gpu < 0) {
-      int conn_error = xcb_connection_has_error(dri2_dpy->conn);
-      if (!swrast) {
-         _eglLog(_EGL_WARNING, "DRI3 error: Could not get DRI3 device");
-         _eglLog(_EGL_WARNING, "Ensure your X server supports DRI3 to get accelerated rendering");
-         if (conn_error)
-            _eglLog(_EGL_WARNING, "DRI3: Failed to initialize");
+   const char *kbase_node = !swrast ? getenv("MESA_KBASE_NODE") : NULL;
+   if (kbase_node && kbase_node[0]) {
+      dri2_dpy->fd_render_gpu = loader_open_device(kbase_node);
+      if (dri2_dpy->fd_render_gpu < 0) {
+         _eglLog(_EGL_WARNING, "DRI3: Could not open MESA_KBASE_NODE '%s'",
+                 kbase_node);
+         return false;
+      }
+      dri2_dpy->fd_display_gpu = dri2_dpy->fd_render_gpu;
+   } else {
+      dri2_dpy->fd_render_gpu =
+         x11_dri3_open(dri2_dpy->conn, dri2_dpy->screen->root, 0);
+      if (dri2_dpy->fd_render_gpu < 0) {
+         int conn_error = xcb_connection_has_error(dri2_dpy->conn);
+         if (!swrast) {
+            _eglLog(_EGL_WARNING, "DRI3 error: Could not get DRI3 device");
+            _eglLog(_EGL_WARNING, "Ensure your X server supports DRI3 to get accelerated rendering");
+            if (conn_error)
+               _eglLog(_EGL_WARNING, "DRI3: Failed to initialize");
+         }
+
+         return false;
       }
 
-      return false;
+      loader_get_user_preferred_fd(&dri2_dpy->fd_render_gpu,
+                                   &dri2_dpy->fd_display_gpu);
    }
-
-   loader_get_user_preferred_fd(&dri2_dpy->fd_render_gpu,
-                                &dri2_dpy->fd_display_gpu);
 
    if (!dri2_dpy->driver_name)
       dri2_dpy->driver_name = loader_get_driver_for_fd(dri2_dpy->fd_render_gpu);
@@ -557,8 +584,10 @@ dri3_x11_connect(struct dri2_egl_display *dri2_dpy, bool swrast)
    /* Only try to get a render device name since dri3 doesn't provide a
     * mechanism for authenticating client opened device node fds. If this
     * fails then don't advertise the extension. */
-   dri2_dpy->device_name =
-      drmGetRenderDeviceNameFromFd(dri2_dpy->fd_render_gpu);
+   if (!loader_fd_is_kbase(dri2_dpy->fd_render_gpu)) {
+      dri2_dpy->device_name =
+         drmGetRenderDeviceNameFromFd(dri2_dpy->fd_render_gpu);
+   }
 #endif
 
    return true;
