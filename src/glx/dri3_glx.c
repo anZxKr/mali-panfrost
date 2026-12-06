@@ -80,6 +80,8 @@
 #include "util/u_debug.h"
 #include "dri_util.h"
 #include "dri_screen.h"
+#include "dri_drawable.h"
+#include "pipe/p_screen.h"
 
 static struct dri3_drawable *
 loader_drawable_to_dri3_drawable(struct loader_dri3_drawable *draw) {
@@ -128,9 +130,29 @@ glx_dri3_get_dri_screen(void)
 }
 
 static void
+glx_dri3_wait_kbase_fence(struct loader_dri3_drawable *draw)
+{
+   struct dri3_drawable *priv = loader_drawable_to_dri3_drawable(draw);
+   struct dri3_screen *psc =
+      priv ? (struct dri3_screen *) priv->base.psc : NULL;
+
+   if (!psc || psc->fd_render_gpu < 0 || !loader_fd_is_kbase(psc->fd_render_gpu))
+      return;
+
+   struct dri_drawable *dri_draw = draw->dri_drawable;
+   if (dri_draw && dri_draw->throttle_fence && dri_draw->screen) {
+      struct pipe_screen *pscreen = dri_draw->screen->base.screen;
+      pscreen->fence_finish(pscreen, NULL, dri_draw->throttle_fence,
+                            OS_TIMEOUT_INFINITE);
+      pscreen->fence_reference(pscreen, &dri_draw->throttle_fence, NULL);
+   }
+}
+
+static void
 glx_dri3_flush_drawable(struct loader_dri3_drawable *draw, unsigned flags)
 {
    loader_dri3_flush(draw, flags, __DRI2_THROTTLE_SWAPBUFFER);
+   glx_dri3_wait_kbase_fence(draw);
 }
 
 static const struct loader_dri3_vtable glx_dri3_vtable = {
@@ -308,6 +330,7 @@ dri3_flush_front_buffer(struct dri_drawable *driDrawable, void *loaderPrivate)
    (void) __glXInitialize(psc->base.dpy);
 
    loader_dri3_flush(draw, __DRI2_FLUSH_DRAWABLE, __DRI2_THROTTLE_FLUSHFRONT);
+   glx_dri3_wait_kbase_fence(draw);
 
    dri_invalidate_drawable(driDrawable);
    loader_dri3_wait_gl(draw);
@@ -474,21 +497,34 @@ dri3_create_screen(int screen, struct glx_display * priv, bool driver_name_is_in
 
    psc->fd_display_gpu = -1;
 
-   psc->fd_render_gpu = x11_dri3_open(c, RootWindow(priv->dpy, screen), None);
-   if (psc->fd_render_gpu < 0) {
-      int conn_error = xcb_connection_has_error(c);
+   const char *kbase_node = getenv("MESA_KBASE_NODE");
+   if (kbase_node && kbase_node[0]) {
+      psc->fd_render_gpu = loader_open_device(kbase_node);
+      if (psc->fd_render_gpu < 0) {
+         glx_screen_cleanup(&psc->base);
+         free(psc);
+         InfoMessageF("screen %d could not open MESA_KBASE_NODE '%s'\n",
+                      screen, kbase_node);
+         return NULL;
+      }
+      psc->fd_display_gpu = psc->fd_render_gpu;
+   } else {
+      psc->fd_render_gpu = x11_dri3_open(c, RootWindow(priv->dpy, screen), None);
+      if (psc->fd_render_gpu < 0) {
+         int conn_error = xcb_connection_has_error(c);
 
-      glx_screen_cleanup(&psc->base);
-      free(psc);
-      InfoMessageF("screen %d does not appear to be DRI3 capable\n", screen);
+         glx_screen_cleanup(&psc->base);
+         free(psc);
+         InfoMessageF("screen %d does not appear to be DRI3 capable\n", screen);
 
-      if (conn_error)
-         ErrorMessageF("Connection closed during DRI3 initialization failure");
+         if (conn_error)
+            ErrorMessageF("Connection closed during DRI3 initialization failure");
 
-      return NULL;
+         return NULL;
+      }
+
+      loader_get_user_preferred_fd(&psc->fd_render_gpu, &psc->fd_display_gpu);
    }
-
-   loader_get_user_preferred_fd(&psc->fd_render_gpu, &psc->fd_display_gpu);
 
    driverName = loader_get_driver_for_fd(psc->fd_render_gpu);
    if (!driverName) {
