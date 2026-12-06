@@ -1,6 +1,6 @@
 /build*/
 !/build-support/
-/dist/
+/dist*/
 /subprojects/*/
 !/subprojects/packagefiles/
 /subprojects/packagecache/
