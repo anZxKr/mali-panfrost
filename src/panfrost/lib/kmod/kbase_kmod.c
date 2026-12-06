@@ -46,6 +46,38 @@
 
 extern const struct pan_kmod_ops kbase_kmod_ops;
 
+/* dma-heap and ION new-ABI UAPI (no kernel header dependency). */
+struct kbase_dma_heap_allocation_data {
+   uint64_t len;
+   uint32_t fd;
+   uint32_t fd_flags;
+   uint64_t heap_flags;
+};
+#define KBASE_DMA_HEAP_IOCTL_ALLOC _IOWR('H', 0x0, struct kbase_dma_heap_allocation_data)
+
+struct kbase_ion_alloc {
+   uint64_t len;
+   uint32_t heap_id_mask;
+   uint32_t flags;
+   uint32_t fd;
+   uint32_t unused;
+};
+struct kbase_ion_heap_data {
+   char name[32];
+   uint32_t type;
+   uint32_t heap_id;
+   uint32_t reserved[3];
+};
+struct kbase_ion_heap_query {
+   uint32_t cnt;
+   uint32_t reserved0;
+   uint64_t heaps;
+   uint32_t reserved1;
+   uint32_t reserved2;
+};
+#define KBASE_ION_IOC_ALLOC      _IOWR('I', 0, struct kbase_ion_alloc)
+#define KBASE_ION_IOC_HEAP_QUERY _IOWR('I', 8, struct kbase_ion_heap_query)
+
 /* ---- kbase UAPI, recovered by measurement ------------------------------------------------- */
 
 #define KBASE_IOCTL_TYPE 0x80
@@ -238,6 +270,9 @@ struct kbase_kmod_dev {
    struct kbase_kmod_vm *vm;
    uint32_t next_handle;
    struct kbase_queue queue;
+   int dma_heap_fd;
+   bool heap_is_ion;
+   uint32_t ion_heap_mask;
 };
 
 static void kbase_queue_init(struct kbase_queue *q);
@@ -249,6 +284,7 @@ struct kbase_kmod_bo {
    /* The mapping that FIXES gpu_va for an ordinary (SAME_VA) allocation, and whose lifetime is
     * the allocation's. NULL for an executable one, whose address comes from the kernel. */
    void *anchor;
+   int dmabuf_fd;
    bool exec;
 };
 
@@ -424,11 +460,48 @@ kbase_kmod_dev_create(int fd, uint32_t flags, const struct pan_kmod_driver *drv_
          mesa_logw("kbase: MEM_EXEC_INIT failed (err=%d); executable BOs will be SAME_VA", errno);
    }
 
+   kbase_dev->dma_heap_fd = -1;
    pan_kmod_dev_init(&kbase_dev->base, fd, flags, drv_info, &kbase_kmod_ops, allocator);
 
    if (!kbase_kmod_query_props(fd, &kbase_dev->base.props)) {
       pan_kmod_dev_cleanup(&kbase_dev->base);
       goto err_free_dev;
+   }
+
+   /* Prefer cached dma-heap / ION (matching Android gralloc) so CPU readers / Termux:X11 don't
+    * stall on uncached memory reads; allow PANFROST_ION_UNCACHED=1 to force uncached. */
+   const bool ion_uncached = debug_get_bool_option("PANFROST_ION_UNCACHED", false);
+   if (ion_uncached)
+      kbase_dev->dma_heap_fd = open("/dev/dma_heap/system-uncached", O_RDONLY | O_CLOEXEC);
+   else
+      kbase_dev->dma_heap_fd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+   if (kbase_dev->dma_heap_fd < 0)
+      kbase_dev->dma_heap_fd = open("/dev/dma_heap/system-uncached", O_RDONLY | O_CLOEXEC);
+   if (kbase_dev->dma_heap_fd < 0)
+      kbase_dev->dma_heap_fd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+   if (kbase_dev->dma_heap_fd < 0) {
+      int ion = open("/dev/ion", O_RDONLY | O_CLOEXEC);
+      if (ion >= 0) {
+         struct kbase_ion_heap_data heaps[16] = {0};
+         struct kbase_ion_heap_query q = {
+            .cnt = ARRAY_SIZE(heaps),
+            .heaps = (uintptr_t)heaps,
+         };
+         if (!ioctl(ion, KBASE_ION_IOC_HEAP_QUERY, &q)) {
+            for (uint32_t i = 0; i < q.cnt && i < ARRAY_SIZE(heaps); i++) {
+               if (heaps[i].type == 0 /* ION_HEAP_TYPE_SYSTEM */) {
+                  kbase_dev->ion_heap_mask = 1u << heaps[i].heap_id;
+                  break;
+               }
+            }
+         }
+         if (kbase_dev->ion_heap_mask) {
+            kbase_dev->dma_heap_fd = ion;
+            kbase_dev->heap_is_ion = true;
+         } else {
+            close(ion);
+         }
+      }
    }
 
    kbase_dev->next_handle = 1;
@@ -446,6 +519,8 @@ kbase_kmod_dev_destroy(struct pan_kmod_dev *dev)
    struct kbase_kmod_dev *kbase_dev = container_of(dev, struct kbase_kmod_dev, base);
 
    kbase_queue_finish(kbase_dev);
+   if (kbase_dev->dma_heap_fd >= 0)
+      close(kbase_dev->dma_heap_fd);
    pan_kmod_dev_cleanup(dev);
    pan_kmod_free(dev->allocator, kbase_dev);
 }
@@ -504,6 +579,97 @@ kbase_kmod_dev_query_user_va_range(const struct pan_kmod_dev *dev)
  * pan_kmod still wants a u32 handle to key its BO table on, so one is synthesised per device.
  */
 
+static int
+kbase_kmod_alloc_dmabuf_fd(struct kbase_kmod_dev *kbase_dev, uint64_t size)
+{
+   if (kbase_dev->dma_heap_fd < 0)
+      return -1;
+
+   if (kbase_dev->heap_is_ion) {
+      struct kbase_ion_alloc ia = {
+         .len = size,
+         .heap_id_mask = kbase_dev->ion_heap_mask,
+         .flags = debug_get_bool_option("PANFROST_ION_UNCACHED", false) ? 0 : 1,
+      };
+      if (ioctl(kbase_dev->dma_heap_fd, KBASE_ION_IOC_ALLOC, &ia)) {
+         mesa_loge("kbase: ION_IOC_ALLOC(%" PRIu64 ") failed (err=%d)", size, errno);
+         return -1;
+      }
+      fcntl(ia.fd, F_SETFD, FD_CLOEXEC);
+      return (int)ia.fd;
+   }
+
+   struct kbase_dma_heap_allocation_data alloc = {
+      .len = size,
+      .fd_flags = O_RDWR | O_CLOEXEC,
+      .heap_flags = 0,
+   };
+   if (ioctl(kbase_dev->dma_heap_fd, KBASE_DMA_HEAP_IOCTL_ALLOC, &alloc)) {
+      mesa_loge("kbase: DMA_HEAP_IOCTL_ALLOC(%" PRIu64 ") failed (err=%d)", size, errno);
+      return -1;
+   }
+   return (int)alloc.fd;
+}
+
+static struct pan_kmod_bo *
+kbase_kmod_import_dmabuf_bo(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm,
+                            int fd, uint64_t size, uint32_t flags, bool own_fd)
+{
+   struct kbase_kmod_dev *kbase_dev = container_of(dev, struct kbase_kmod_dev, base);
+
+   struct kbase_kmod_bo *bo = pan_kmod_dev_alloc(dev, sizeof(*bo));
+   if (!bo) {
+      if (own_fd)
+         close(fd);
+      return NULL;
+   }
+
+   /* CPU and GPU read/write, SAME_VA. Not COHERENT_LOCAL: that is a property of memory kbase
+    * allocates, and an import is the exporter's. */
+   int dmabuf = fd;
+   union kbase_ioctl_mem_import req = {
+      .in = {
+         .flags = 0xfull | BASE_MEM_SAME_VA,
+         .phandle = (uint64_t)(uintptr_t)&dmabuf,
+         .type = BASE_MEM_IMPORT_TYPE_UMM,
+      },
+   };
+   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_IMPORT, &req)) {
+      mesa_loge("kbase: MEM_IMPORT of dma-buf fd %d failed (err=%d)", fd, errno);
+      goto err_free_bo;
+   }
+
+   const uint64_t pages = req.out.va_pages;
+   if (!(req.out.flags & (BASE_MEM_SAME_VA | BASE_MEM_NEED_MMAP)) || pages * 4096 < size) {
+      mesa_loge("kbase: MEM_IMPORT returned flags 0x%" PRIx64 ", %" PRIu64 " pages for %" PRIu64
+                " bytes; only a SAME_VA import is handled",
+                (uint64_t)req.out.flags, pages, size);
+      goto err_free_bo;
+   }
+
+   void *anchor = mmap(NULL, pages * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd,
+                       (off_t)req.out.gpu_va);
+   if (anchor == MAP_FAILED) {
+      mesa_loge("kbase: could not map the imported cookie 0x%" PRIx64 " (err=%d)",
+                (uint64_t)req.out.gpu_va, errno);
+      goto err_free_bo;
+   }
+
+   bo->exec = false;
+   bo->anchor = anchor;
+   bo->gpu_va = (uint64_t)(uintptr_t)anchor;
+   bo->dmabuf_fd = own_fd ? fd : -1;
+   pan_kmod_bo_init(&bo->base, dev, exclusive_vm, pages * 4096, flags,
+                    kbase_dev->next_handle++);
+   return &bo->base;
+
+err_free_bo:
+   if (own_fd)
+      close(fd);
+   pan_kmod_dev_free(dev, bo);
+   return NULL;
+}
+
 static struct pan_kmod_bo *
 kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, uint64_t size,
                     uint32_t flags)
@@ -517,12 +683,21 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
 
    const bool exec = flags & PAN_KMOD_BO_FLAG_EXECUTABLE;
    const bool grow = !exec && (flags & PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT);
+   const uint64_t pages = DIV_ROUND_UP(size, 4096);
+
+   if (flags & PAN_KMOD_BO_FLAG_EXPORTABLE) {
+      if (exec || grow)
+         return NULL;
+      int dmabuf_fd = kbase_kmod_alloc_dmabuf_fd(kbase_dev, pages * 4096);
+      if (dmabuf_fd < 0)
+         return NULL;
+      return kbase_kmod_import_dmabuf_bo(dev, exclusive_vm, dmabuf_fd, pages * 4096, flags, true);
+   }
 
    struct kbase_kmod_bo *bo = pan_kmod_dev_alloc(dev, sizeof(*bo));
    if (!bo)
       return NULL;
 
-   const uint64_t pages = DIV_ROUND_UP(size, 4096);
    union kbase_ioctl_mem_alloc req = {
       .in = {
          .va_pages = pages,
@@ -541,6 +716,7 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
 
    bo->exec = exec;
    bo->anchor = NULL;
+   bo->dmabuf_fd = -1;
 
    if (exec) {
       /* The exec zone hands back the address itself. Leave the mapping to whoever wants one:
@@ -580,8 +756,10 @@ kbase_kmod_bo_free(struct pan_kmod_bo *bo)
       /* Dropping the anchor IS the free for a SAME_VA region. MEM_FREE refuses these. */
       if (munmap(kbase_bo->anchor, bo->size))
          mesa_loge("kbase: releasing the anchor at %p failed (err=%d)", kbase_bo->anchor, errno);
-
    }
+
+   if (kbase_bo->dmabuf_fd >= 0)
+      close(kbase_bo->dmabuf_fd);
 
    pan_kmod_dev_free(bo->dev, kbase_bo);
 }
@@ -609,52 +787,24 @@ kbase_kmod_bo_wait(struct pan_kmod_bo *bo, int64_t timeout_ns, bool for_read_onl
 static struct pan_kmod_bo *
 kbase_kmod_bo_import_fd(struct pan_kmod_dev *dev, int fd, uint64_t size)
 {
-   struct kbase_kmod_dev *kbase_dev = container_of(dev, struct kbase_kmod_dev, base);
+   return kbase_kmod_import_dmabuf_bo(dev, NULL, fd, size, PAN_KMOD_BO_FLAG_IMPORTED, false);
+}
 
-   struct kbase_kmod_bo *bo = pan_kmod_dev_alloc(dev, sizeof(*bo));
-   if (!bo)
-      return NULL;
+static int
+kbase_kmod_bo_export_fd(struct pan_kmod_bo *bo)
+{
+   struct kbase_kmod_bo *kbase_bo = container_of(bo, struct kbase_kmod_bo, base);
 
-   /* CPU and GPU read/write, SAME_VA. Not COHERENT_LOCAL: that is a property of memory kbase
-    * allocates, and an import is the exporter's. */
-   int dmabuf = fd;
-   union kbase_ioctl_mem_import req = {
-      .in = {
-         .flags = 0xfull | BASE_MEM_SAME_VA,
-         .phandle = (uint64_t)(uintptr_t)&dmabuf,
-         .type = BASE_MEM_IMPORT_TYPE_UMM,
-      },
-   };
-   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_IMPORT, &req)) {
-      mesa_loge("kbase: MEM_IMPORT of dma-buf fd %d failed (err=%d)", fd, errno);
-      pan_kmod_dev_free(dev, bo);
-      return NULL;
+   if (kbase_bo->dmabuf_fd < 0) {
+      mesa_loge("kbase: cannot export non-dmabuf BO (handle=%u)", bo->handle);
+      return -1;
    }
 
-   const uint64_t pages = req.out.va_pages;
-   if (!(req.out.flags & (BASE_MEM_SAME_VA | BASE_MEM_NEED_MMAP)) || pages * 4096 < size) {
-      mesa_loge("kbase: MEM_IMPORT returned flags 0x%" PRIx64 ", %" PRIu64 " pages for %" PRIu64
-                " bytes; only a SAME_VA import is handled",
-                (uint64_t)req.out.flags, pages, size);
-      pan_kmod_dev_free(dev, bo);
-      return NULL;
-   }
-
-   void *anchor = mmap(NULL, pages * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd,
-                       (off_t)req.out.gpu_va);
-   if (anchor == MAP_FAILED) {
-      mesa_loge("kbase: could not map the imported cookie 0x%" PRIx64 " (err=%d)",
-                (uint64_t)req.out.gpu_va, errno);
-      pan_kmod_dev_free(dev, bo);
-      return NULL;
-   }
-
-   bo->exec = false;
-   bo->anchor = anchor;
-   bo->gpu_va = (uint64_t)(uintptr_t)anchor;
-   pan_kmod_bo_init(&bo->base, dev, NULL, pages * 4096, PAN_KMOD_BO_FLAG_IMPORTED,
-                    kbase_dev->next_handle++);
-   return &bo->base;
+   int fd = fcntl(kbase_bo->dmabuf_fd, F_DUPFD_CLOEXEC, 3);
+   if (fd < 0)
+      mesa_loge("kbase: F_DUPFD_CLOEXEC on dmabuf fd %d failed (err=%d)",
+                kbase_bo->dmabuf_fd, errno);
+   return fd;
 }
 
 static struct pan_kmod_bo *
@@ -1535,6 +1685,16 @@ kbase_kmod_query_timestamp(const struct pan_kmod_dev *dev)
 #endif
 }
 
+bool
+pan_kmod_kbase_can_export(const struct pan_kmod_dev *dev)
+{
+   if (!pan_kmod_dev_is_kbase(dev))
+      return false;
+
+   const struct kbase_kmod_dev *kbase_dev = container_of(dev, const struct kbase_kmod_dev, base);
+   return kbase_dev->dma_heap_fd >= 0;
+}
+
 const struct pan_kmod_ops kbase_kmod_ops = {
    .dev_create = kbase_kmod_dev_create,
    .dev_destroy = kbase_kmod_dev_destroy,
@@ -1543,6 +1703,7 @@ const struct pan_kmod_ops kbase_kmod_ops = {
    .bo_free = kbase_kmod_bo_free,
    .bo_import = kbase_kmod_bo_import,
    .bo_import_fd = kbase_kmod_bo_import_fd,
+   .bo_export_fd = kbase_kmod_bo_export_fd,
    .bo_get_mmap_offset = kbase_kmod_bo_get_mmap_offset,
    .bo_wait = kbase_kmod_bo_wait,
    .vm_create = kbase_kmod_vm_create,

@@ -129,6 +129,12 @@ enum pan_kmod_bo_flags {
     * the KMD to force non-coherent mappings on IO coherent setup.
     */
    PAN_KMOD_BO_FLAG_IO_COHERENT = BITFIELD_BIT(7),
+
+   /* Buffer object may be exported as a dma-buf fd via pan_kmod_bo_export().
+    * Backends without GEM handle export (kbase) use this to back the BO with
+    * an exportable dma-buf (dma-heap / ION) at allocation time.
+    */
+   PAN_KMOD_BO_FLAG_EXPORTABLE = BITFIELD_BIT(8),
 };
 
 /* Allowed group priority flags. */
@@ -496,6 +502,12 @@ struct pan_kmod_ops {
     */
    int (*bo_export)(struct pan_kmod_bo *bo, int dmabuf_fd);
 
+   /* Export a buffer object directly to a dma-buf fd (for kbase).
+    * When set, replaces drmPrimeHandleToFD() + bo_export().
+    * This method is optional.
+    */
+   int (*bo_export_fd)(struct pan_kmod_bo *bo);
+
    /* Get the file offset to use to mmap() a buffer object. */
    off_t (*bo_get_mmap_offset)(struct pan_kmod_bo *bo);
 
@@ -712,15 +724,21 @@ pan_kmod_bo_export(struct pan_kmod_bo *bo)
 
    int fd;
 
-   if (drmPrimeHandleToFD(bo->dev->fd, bo->handle, DRM_CLOEXEC | DRM_RDWR,
-                          &fd)) {
-      mesa_loge("drmPrimeHandleToFD() failed (err=%d)", errno);
-      return -1;
-   }
+   if (bo->dev->ops->bo_export_fd) {
+      fd = bo->dev->ops->bo_export_fd(bo);
+      if (fd < 0)
+         return -1;
+   } else {
+      if (drmPrimeHandleToFD(bo->dev->fd, bo->handle, DRM_CLOEXEC | DRM_RDWR,
+                             &fd)) {
+         mesa_loge("drmPrimeHandleToFD() failed (err=%d)", errno);
+         return -1;
+      }
 
-   if (bo->dev->ops->bo_export && bo->dev->ops->bo_export(bo, fd)) {
-      close(fd);
-      return -1;
+      if (bo->dev->ops->bo_export && bo->dev->ops->bo_export(bo, fd)) {
+         close(fd);
+         return -1;
+      }
    }
 
    bo->flags |= PAN_KMOD_BO_FLAG_EXPORTED;

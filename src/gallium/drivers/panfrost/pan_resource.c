@@ -27,6 +27,7 @@
 #include "util/streaming-load-memcpy.h"
 
 #include "decode.h"
+#include "kmod/kbase_kmod.h"
 #include "pan_afbc.h"
 #include "pan_afrc.h"
 #include "pan_blitter.h"
@@ -554,6 +555,11 @@ panfrost_should_afbc(struct panfrost_device *dev,
 
    /* AFBC support is optional */
    if (!dev->has_afbc)
+      return false;
+
+   /* On kbase, external X11/scanout consumers expect linear dma-bufs. */
+   if (pan_kmod_dev_is_kbase(dev->kmod.dev) &&
+       (pres->base.bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)))
       return false;
 
    /* AFBC<-->staging is expensive */
@@ -1122,7 +1128,7 @@ panfrost_resource_create_with_modifier(struct pipe_screen *screen,
       uint32_t flags = PAN_BO_DELAY_MMAP;
 
       /* If the resource is never exported, we can make the BO private. */
-      if (template->bind & PIPE_BIND_SHARED)
+      if (template->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET))
          flags |= PAN_BO_SHAREABLE;
 
       char *res_label =
