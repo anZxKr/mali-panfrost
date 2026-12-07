@@ -1931,6 +1931,7 @@ dri2_wl_swap_buffers_with_damage(_EGLDisplay *disp, _EGLSurface *draw,
                                         &dri2_surf->current->wayland_buffer,
                                         NULL);
 
+   dri2_wait_kbase_fence(disp, dri2_surf->dri_drawable);
    wl_surface_commit(dri2_surf->wayland_surface.wrapper);
 
    /* If we're not waiting for a frame callback then we'll at least throttle
@@ -2626,7 +2627,8 @@ dri2_wl_add_configs_for_visuals(_EGLDisplay *disp)
 }
 
 static bool
-dri2_initialize_wayland_drm_extensions(struct dri2_egl_display *dri2_dpy)
+dri2_initialize_wayland_drm_extensions(struct dri2_egl_display *dri2_dpy,
+                                       bool has_kbase)
 {
    /* Get default dma-buf feedback */
    if (dri2_dpy->wl_dmabuf &&
@@ -2649,6 +2651,11 @@ dri2_initialize_wayland_drm_extensions(struct dri2_egl_display *dri2_dpy)
       dmabuf_feedback_format_table_fini(&dri2_dpy->format_table);
    }
 
+   /* With MESA_KBASE_NODE and zwp_linux_dmabuf_v1 already negotiated, we do
+    * not need wl_drm device discovery or DRM master authentication. */
+   if (has_kbase && dri2_dpy->wl_dmabuf)
+      return true;
+
 #ifdef HAVE_BIND_WL_DISPLAY
    /* We couldn't retrieve a render node from the dma-buf feedback (or the
     * feedback was not advertised at all), so we must fallback to wl_drm. */
@@ -2660,13 +2667,20 @@ dri2_initialize_wayland_drm_extensions(struct dri2_egl_display *dri2_dpy)
 
       if (dri2_dpy->wl_drm == NULL)
          return false;
-      if (roundtrip(dri2_dpy) < 0 || dri2_dpy->fd_render_gpu == -1)
+      if (roundtrip(dri2_dpy) < 0)
+         return false;
+      if (has_kbase)
+         return true;
+      if (dri2_dpy->fd_render_gpu == -1)
          return false;
 
       if (!dri2_dpy->authenticated &&
           (roundtrip(dri2_dpy) < 0 || !dri2_dpy->authenticated))
          return false;
    }
+#else
+   if (has_kbase && dri2_dpy->wl_dmabuf)
+      return true;
 #endif
    return true;
 }
@@ -2675,6 +2689,9 @@ static EGLBoolean
 dri2_initialize_wayland_drm(_EGLDisplay *disp)
 {
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
+   const char *kbase_node =
+      !disp->Options.Zink ? getenv("MESA_KBASE_NODE") : NULL;
+   const bool has_kbase = kbase_node && *kbase_node;
 
    if (dri2_wl_formats_init(&dri2_dpy->formats) < 0)
       goto cleanup;
@@ -2708,29 +2725,48 @@ dri2_initialize_wayland_drm(_EGLDisplay *disp)
    if (roundtrip(dri2_dpy) < 0)
       goto cleanup;
 
-   if (!dri2_initialize_wayland_drm_extensions(dri2_dpy))
+   if (!dri2_initialize_wayland_drm_extensions(dri2_dpy, has_kbase))
       goto cleanup;
 
-   loader_get_user_preferred_fd(&dri2_dpy->fd_render_gpu,
-                                &dri2_dpy->fd_display_gpu);
-
-   if (dri2_dpy->fd_render_gpu != dri2_dpy->fd_display_gpu) {
-      free(dri2_dpy->device_name);
-      dri2_dpy->device_name =
-         loader_get_device_name_for_fd(dri2_dpy->fd_render_gpu);
-      if (!dri2_dpy->device_name) {
-         _eglError(EGL_BAD_ALLOC, "wayland-egl: failed to get device name "
-                                  "for requested GPU");
+   if (has_kbase) {
+      int kbase_fd = loader_open_device(kbase_node);
+      if (kbase_fd < 0) {
+         _eglLog(_EGL_WARNING, "wayland-egl: Could not open MESA_KBASE_NODE '%s'",
+                 kbase_node);
          goto cleanup;
       }
-   }
+      if (dri2_dpy->fd_render_gpu >= 0)
+         close(dri2_dpy->fd_render_gpu);
+      free(dri2_dpy->device_name);
+      dri2_dpy->fd_render_gpu = kbase_fd;
+      dri2_dpy->fd_display_gpu = kbase_fd;
+      dri2_dpy->device_name = strdup(kbase_node);
+      dri2_dpy->is_render_node = true;
+#ifdef HAVE_BIND_WL_DISPLAY
+      dri2_dpy->authenticated = true;
+#endif
+   } else {
+      loader_get_user_preferred_fd(&dri2_dpy->fd_render_gpu,
+                                   &dri2_dpy->fd_display_gpu);
 
-   /* we have to do the check now, because loader_get_user_preferred_fd
-    * will return a render-node when the requested gpu is different
-    * to the server, but also if the client asks for the same gpu than
-    * the server by requesting its pci-id */
-   dri2_dpy->is_render_node =
-      drmGetNodeTypeFromFd(dri2_dpy->fd_render_gpu) == DRM_NODE_RENDER;
+      if (dri2_dpy->fd_render_gpu != dri2_dpy->fd_display_gpu) {
+         free(dri2_dpy->device_name);
+         dri2_dpy->device_name =
+            loader_get_device_name_for_fd(dri2_dpy->fd_render_gpu);
+         if (!dri2_dpy->device_name) {
+            _eglError(EGL_BAD_ALLOC, "wayland-egl: failed to get device name "
+                                     "for requested GPU");
+            goto cleanup;
+         }
+      }
+
+      /* we have to do the check now, because loader_get_user_preferred_fd
+       * will return a render-node when the requested gpu is different
+       * to the server, but also if the client asks for the same gpu than
+       * the server by requesting its pci-id */
+      dri2_dpy->is_render_node =
+         drmGetNodeTypeFromFd(dri2_dpy->fd_render_gpu) == DRM_NODE_RENDER;
+   }
 
    if (disp->Options.Zink)
       dri2_dpy->driver_name = strdup("zink");
@@ -2749,7 +2785,7 @@ dri2_initialize_wayland_drm(_EGLDisplay *disp)
    if (!dri2_create_screen(disp))
       goto cleanup;
 
-   if (!dri2_setup_device(disp, false)) {
+   if (!dri2_setup_device(disp, has_kbase)) {
       _eglError(EGL_NOT_INITIALIZED, "DRI2: failed to setup EGLDevice");
       goto cleanup;
    }
@@ -2776,7 +2812,8 @@ dri2_initialize_wayland_drm(_EGLDisplay *disp)
     * because the buffer of the EGLImage has likely a tiling mode the server
     * gpu won't support. These is no way to check for now. Thus do not support
     * the extension */
-   if (dri2_dpy->fd_render_gpu == dri2_dpy->fd_display_gpu)
+   if (dri2_dpy->fd_render_gpu == dri2_dpy->fd_display_gpu &&
+       (!has_kbase || dri2_dpy->wl_dmabuf))
       disp->Extensions.WL_create_wayland_buffer_from_image = EGL_TRUE;
 #endif
 

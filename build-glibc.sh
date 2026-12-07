@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build Panfrost with X11 EGL/GLX (GLVND + DRI3) and Surfaceless support for aarch64 glibc Linux.
+# Build Panfrost with X11 (EGL/GLX DRI3), Wayland EGL, and Surfaceless support for aarch64 glibc Linux.
 #
 # usage: ./build-glibc.sh
 #
@@ -19,6 +19,7 @@
 #     libxcb-shm0-dev:arm64 libxcb-sync-dev:arm64 libxcb-xfixes0-dev:arm64
 #     libxshmfence-dev:arm64 libxcb-glx0-dev:arm64 libxxf86vm-dev:arm64
 #     libxext-dev:arm64 libxdamage-dev:arm64 x11proto-gl-dev
+#     libwayland-dev:arm64 libwayland-egl-backend-dev:arm64 wayland-protocols wayland-scanner++
 set -eu
 
 cd "$(dirname "$0")"
@@ -60,7 +61,7 @@ done
 PATH="$PWD/$HOSTB/bin:$PATH"
 export PATH
 
-# --- stage 2: aarch64 glibc driver (EGL + GLX + X11 DRI3 + Surfaceless) -----------------------
+# --- stage 2: aarch64 glibc driver (EGL + GLX + X11 DRI3 + Wayland + Surfaceless) -----------------
 mkdir -p "$BUILD" "$DIST"
 MESON_CROSS_ARGS=""
 
@@ -104,7 +105,7 @@ if [ ! -f "$BUILD/build.ninja" ]; then
    meson setup "$BUILD" $MESON_CROSS_ARGS \
       --prefix=/usr \
       --buildtype=release \
-      -Dplatforms=x11 \
+      -Dplatforms=x11,wayland \
       -Degl=enabled \
       -Dglvnd=enabled \
       -Dgles2=enabled \

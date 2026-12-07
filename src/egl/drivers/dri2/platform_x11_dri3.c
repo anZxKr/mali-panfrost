@@ -103,18 +103,7 @@ egl_dri3_flush_drawable(struct loader_dri3_drawable *draw, unsigned flags)
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
 
    dri2_flush_drawable_for_swapbuffers(disp, &dri3_surf->surf.base);
-
-   /* kbase dma-bufs (dma-heap/ION) have no kernel dma_resv fence for Xorg,
-    * so wait for the submitted GPU work before PresentPixmap. */
-   if (dri2_dpy->fd_render_gpu >= 0 && loader_fd_is_kbase(dri2_dpy->fd_render_gpu)) {
-      struct dri_drawable *dri_draw = draw->dri_drawable;
-      if (dri_draw && dri_draw->throttle_fence && dri_draw->screen) {
-         struct pipe_screen *pscreen = dri_draw->screen->base.screen;
-         pscreen->fence_finish(pscreen, NULL, dri_draw->throttle_fence,
-                               OS_TIMEOUT_INFINITE);
-         pscreen->fence_reference(pscreen, &dri_draw->throttle_fence, NULL);
-      }
-   }
+   dri2_wait_kbase_fence(disp, draw->dri_drawable);
 }
 
 static const struct loader_dri3_vtable egl_dri3_vtable = {

@@ -608,21 +608,14 @@ dri2_flush_drawable_for_swapbuffers_flags(
 void
 dri2_flush_drawable_for_swapbuffers(_EGLDisplay *disp, _EGLSurface *draw);
 
+void
+dri2_wait_kbase_fence(_EGLDisplay *disp, struct dri_drawable *dri_draw);
+
 const struct dri_config *
 dri2_get_dri_config(struct dri2_egl_config *conf, EGLint surface_type,
                     EGLenum colorspace);
-#include "dri_util.h"
-static inline void
-dri2_set_WL_bind_wayland_display(_EGLDisplay *disp)
-{
-#ifdef HAVE_BIND_WL_DISPLAY
-   struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
-
-   disp->Extensions.WL_bind_wayland_display =
-      dri2_dpy->fd_render_gpu >= 0 &&
-      dri2_dpy->has_dmabuf_import && dri2_dpy->has_dmabuf_export;
-#endif
-}
+void
+dri2_set_WL_bind_wayland_display(_EGLDisplay *disp);
 
 void
 dri2_display_destroy(_EGLDisplay *disp);
