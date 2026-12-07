@@ -315,6 +315,50 @@ kbase_gpuprop_get(const uint8_t *buf, unsigned size, unsigned want, uint64_t dfl
    return dflt;
 }
 
+#if defined(__aarch64__)
+/* Resolve the SoC generic timer frequency (Hz) when CNTFRQ_EL0 reads 0 in EL0. */
+static uint64_t
+kbase_read_timer_freq_hz(void)
+{
+   uint64_t freq = 0;
+   __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+   if (freq)
+      return freq;
+
+   static const char *const dt_paths[] = {
+      "/proc/device-tree/timer/clock-frequency",
+      "/sys/firmware/devicetree/base/timer/clock-frequency",
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(dt_paths); i++) {
+      int fd = open(dt_paths[i], O_RDONLY | O_CLOEXEC);
+      if (fd >= 0) {
+         uint32_t be_hz = 0;
+         ssize_t n = read(fd, &be_hz, sizeof(be_hz));
+         close(fd);
+         if (n == (ssize_t)sizeof(be_hz) && be_hz)
+            return __builtin_bswap32(be_hz);
+      }
+   }
+
+   /* Last resort when both CNTFRQ_EL0 and device-tree are unavailable:
+    * calibrate CNTVCT_EL0 against CLOCK_MONOTONIC over 10 ms. */
+   struct timespec t0, t1, req = {0, 10000000};
+   uint64_t c0, c1;
+   clock_gettime(CLOCK_MONOTONIC, &t0);
+   __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(c0) : : "memory");
+   nanosleep(&req, NULL);
+   clock_gettime(CLOCK_MONOTONIC, &t1);
+   __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(c1) : : "memory");
+
+   int64_t ns = (t1.tv_sec - t0.tv_sec) * 1000000000LL + (t1.tv_nsec - t0.tv_nsec);
+   if (ns > 0 && c1 > c0) {
+      uint64_t est = (uint64_t)(((double)(c1 - c0) * 1e9) / (double)ns);
+      return ((est + 50000) / 100000) * 100000;
+   }
+   return 0;
+}
+#endif
+
 static bool
 kbase_kmod_query_props(int fd, struct pan_kmod_dev_props *props)
 {
@@ -391,8 +435,7 @@ kbase_kmod_query_props(int fd, struct pan_kmod_dev_props *props)
    /* The GPU's SYSTEM_TIMESTAMP (what a WRITE_VALUE job stores) is the SoC's system counter, the
     * one the CPU reads as CNTVCT_EL0, so its frequency is CNTFRQ_EL0 and the current value can
     * be read without the kernel. */
-   uint64_t freq;
-   __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+   const uint64_t freq = kbase_read_timer_freq_hz();
    if (freq) {
       props->gpu_can_query_timestamp = true;
       props->timestamp_device_coherent = true;
