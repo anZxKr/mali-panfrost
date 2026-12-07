@@ -698,10 +698,17 @@ kbase_kmod_import_dmabuf_bo(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclus
       goto err_free_bo;
    }
 
+   const int exported_fd = own_fd ? fd : fcntl(fd, F_DUPFD_CLOEXEC, 3);
+   if (exported_fd < 0) {
+      mesa_loge("kbase: could not dup imported dma-buf fd %d (err=%d)", fd, errno);
+      munmap(anchor, pages * 4096);
+      goto err_free_bo;
+   }
+
    bo->exec = false;
    bo->anchor = anchor;
    bo->gpu_va = (uint64_t)(uintptr_t)anchor;
-   bo->dmabuf_fd = own_fd ? fd : -1;
+   bo->dmabuf_fd = exported_fd;
    pan_kmod_bo_init(&bo->base, dev, exclusive_vm, pages * 4096, flags,
                     kbase_dev->next_handle++);
    return &bo->base;

@@ -843,16 +843,16 @@ loader_get_driver_for_fd(int fd)
          return strdup(override);
    }
 
+   /* Arm's kbase node (/dev/mali0) is not a DRM device: drmGetVersion on it fails on some kernels
+    * and returns garbage on others. Gallium panfrost drives it through its kbase backend. */
+   if (loader_fd_is_kbase(fd) || loader_fd_is_kbase_proxy(fd))
+      return strdup("panfrost");
+
 #if defined(USE_DRICONF)
    driver = loader_get_dri_config_driver(fd);
    if (driver)
       return driver;
 #endif
-
-   /* Arm's kbase node (/dev/mali0) is not a DRM device: drmGetVersion on it fails on some kernels
-    * and returns garbage on others. Gallium panfrost drives it through its kbase backend. */
-   if (loader_fd_is_kbase(fd) || loader_fd_is_kbase_proxy(fd))
-      return strdup("panfrost");
 
    driver = loader_get_pci_driver(fd);
    if (!driver)
