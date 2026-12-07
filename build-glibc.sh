@@ -112,7 +112,9 @@ if [ ! -f "$BUILD/build.ninja" ]; then
       -Dopengl=true \
       -Dgles1=disabled \
       -Dglx=dri \
-      -Dgbm=disabled \
+      -Dgbm=enabled \
+      -Dlibgbm-external=false \
+      -Dgbm-backends-path=/opt/panfrost-kbase/gbm \
       -Dgallium-drivers=panfrost \
       -Dvulkan-drivers= \
       -Dxlib-lease=disabled \
@@ -138,8 +140,11 @@ trap 'rm -rf "$STAGE"' EXIT
 DESTDIR="$STAGE" meson install -C "$BUILD" --no-rebuild >/dev/null
 
 GALLIUM_SO="$(basename "$STAGE"/usr/lib/libgallium-*.so)"
+mkdir -p "$DIST/gbm"
 cp "$STAGE/usr/lib/libEGL_mesa.so.0.0.0" "$DIST/"
 cp "$STAGE/usr/lib/libGLX_mesa.so.0.0.0" "$DIST/"
+cp "$STAGE/usr/lib/libgbm.so.1.0.0" "$DIST/"
+cp "$STAGE/usr/lib/gbm/dri_gbm.so" "$DIST/gbm/"
 cp "$STAGE/usr/lib/$GALLIUM_SO" "$DIST/"
 cp "$STAGE/usr/share/glvnd/egl_vendor.d/50_mesa.json" "$DIST/"
 if [ -f android/NOTICE.txt ]; then
@@ -149,14 +154,18 @@ fi
 "$STRIP_BIN" --strip-unneeded \
    "$DIST/libEGL_mesa.so.0.0.0" \
    "$DIST/libGLX_mesa.so.0.0.0" \
+   "$DIST/libgbm.so.1.0.0" \
+   "$DIST/gbm/dri_gbm.so" \
    "$DIST/$GALLIUM_SO"
 
 ln -sfn libEGL_mesa.so.0.0.0 "$DIST/libEGL_mesa.so.0"
 ln -sfn libEGL_mesa.so.0 "$DIST/libEGL_mesa.so"
 ln -sfn libGLX_mesa.so.0.0.0 "$DIST/libGLX_mesa.so.0"
 ln -sfn libGLX_mesa.so.0 "$DIST/libGLX_mesa.so"
+ln -sfn libgbm.so.1.0.0 "$DIST/libgbm.so.1"
+ln -sfn libgbm.so.1 "$DIST/libgbm.so"
 
-PACK_FILES="libEGL_mesa.so.0.0.0 libEGL_mesa.so.0 libEGL_mesa.so libGLX_mesa.so.0.0.0 libGLX_mesa.so.0 libGLX_mesa.so $GALLIUM_SO 50_mesa.json"
+PACK_FILES="libEGL_mesa.so.0.0.0 libEGL_mesa.so.0 libEGL_mesa.so libGLX_mesa.so.0.0.0 libGLX_mesa.so.0 libGLX_mesa.so libgbm.so.1.0.0 libgbm.so.1 libgbm.so gbm/dri_gbm.so $GALLIUM_SO 50_mesa.json"
 if [ -f "$DIST/NOTICE.txt" ]; then
    PACK_FILES="$PACK_FILES NOTICE.txt"
 fi

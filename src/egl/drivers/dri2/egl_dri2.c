@@ -1684,7 +1684,8 @@ dri2_wait_kbase_fence(_EGLDisplay *disp, struct dri_drawable *dri_draw)
    /* kbase dma-bufs (dma-heap/ION) carry no kernel dma_resv fence for the
     * display server or compositor, so wait on the GPU work before submit. */
    if (dri2_dpy->fd_render_gpu >= 0 &&
-       loader_fd_is_kbase(dri2_dpy->fd_render_gpu) &&
+       (loader_fd_is_kbase(dri2_dpy->fd_render_gpu) ||
+        loader_fd_is_kbase_proxy(dri2_dpy->fd_render_gpu)) &&
        dri_draw && dri_draw->throttle_fence && dri_draw->screen) {
       struct pipe_screen *pscreen = dri_draw->screen->base.screen;
       pscreen->fence_finish(pscreen, NULL, dri_draw->throttle_fence,
@@ -1704,6 +1705,7 @@ dri2_set_WL_bind_wayland_display(_EGLDisplay *disp)
    disp->Extensions.WL_bind_wayland_display =
       dri2_dpy->fd_render_gpu >= 0 &&
       !loader_fd_is_kbase(dri2_dpy->fd_render_gpu) &&
+      !loader_fd_is_kbase_proxy(dri2_dpy->fd_render_gpu) &&
       dri2_dpy->has_dmabuf_import && dri2_dpy->has_dmabuf_export;
 #endif
 }

@@ -24,10 +24,18 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#ifdef __linux__
+#include <sys/sysmacros.h>
+#endif
 #include <unistd.h>
 
 #include "util/format/u_format.h"
 #include "util/os_file.h"
+#include "util/os_misc.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
 #include "util/u_screen.h"
@@ -118,9 +126,65 @@ free_dumb:
    return NULL;
 }
 
+static int
+panfrost_open_kbase_for_proxy_fd(int fd)
+{
+   const char *kbase_node = os_get_option("MESA_KBASE_NODE");
+   if (!kbase_node || !*kbase_node)
+      return -1;
+
+   char link[64], path[256];
+   snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+   const ssize_t n = readlink(link, path, sizeof(path) - 1);
+   if (n > 0) {
+      path[n] = '\0';
+      if (strncmp(path, "/dev/mali", 9) == 0)
+         return -1;
+   }
+
+   bool is_vgem = false;
+   drmVersionPtr version = drmGetVersion(fd);
+   if (version) {
+      is_vgem = version->name_len == 4 &&
+                strncmp(version->name, "vgem", 4) == 0;
+      drmFreeVersion(version);
+   }
+
+#ifdef __linux__
+   if (!is_vgem) {
+      struct stat sbuf;
+      if (fstat(fd, &sbuf) == 0 && major(sbuf.st_rdev) == 226) {
+         char mpath[128];
+         snprintf(mpath, sizeof(mpath), "/sys/dev/char/%u:%u/device/modalias",
+                  major(sbuf.st_rdev), minor(sbuf.st_rdev));
+         char *modalias = os_read_file(mpath, NULL);
+         if (modalias) {
+            is_vgem = strncmp(modalias, "platform:vgem", 13) == 0;
+            free(modalias);
+         }
+      }
+   }
+#endif
+
+   if (!is_vgem)
+      return -1;
+
+   return open(kbase_node, O_RDWR | O_CLOEXEC);
+}
+
 struct pipe_screen *
 panfrost_drm_screen_create(int fd, const struct pipe_screen_config *config)
 {
+   int kbase_fd = panfrost_open_kbase_for_proxy_fd(fd);
+   if (kbase_fd >= 0) {
+      struct pipe_screen *screen =
+         u_pipe_screen_lookup_or_create(kbase_fd, config, NULL,
+                                        panfrost_create_screen);
+      if (!screen)
+         close(kbase_fd);
+      return screen;
+   }
+
    return u_pipe_screen_lookup_or_create(os_dupfd_cloexec(fd), config, NULL,
                                          panfrost_create_screen);
 }

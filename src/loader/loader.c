@@ -787,6 +787,46 @@ loader_fd_is_kbase(int fd)
    return strncmp(path, "/dev/mali", 9) == 0;
 }
 
+bool
+loader_fd_is_kbase_proxy(int fd)
+{
+   if (fd < 0)
+      return false;
+
+   const char *kbase = os_get_option("MESA_KBASE_NODE");
+   if (!kbase || !*kbase)
+      return false;
+
+#ifdef HAVE_LIBDRM
+   drmVersionPtr version = drmGetVersion(fd);
+   if (version) {
+      const bool is_vgem = version->name_len == 4 &&
+                           strncmp(version->name, "vgem", 4) == 0;
+      drmFreeVersion(version);
+      if (is_vgem)
+         return true;
+   }
+#endif
+
+#ifdef __linux__
+   struct stat sbuf;
+   if (fstat(fd, &sbuf) == 0 && major(sbuf.st_rdev) == 226) {
+      char path[PATH_MAX + 1];
+      snprintf(path, sizeof(path), "/sys/dev/char/%u:%u/device/modalias",
+               major(sbuf.st_rdev), minor(sbuf.st_rdev));
+      char *modalias = os_read_file(path, NULL);
+      if (modalias) {
+         const bool is_vgem = strncmp(modalias, "platform:vgem", 13) == 0;
+         free(modalias);
+         if (is_vgem)
+            return true;
+      }
+   }
+#endif
+
+   return false;
+}
+
 char *
 loader_get_driver_for_fd(int fd)
 {
@@ -811,7 +851,7 @@ loader_get_driver_for_fd(int fd)
 
    /* Arm's kbase node (/dev/mali0) is not a DRM device: drmGetVersion on it fails on some kernels
     * and returns garbage on others. Gallium panfrost drives it through its kbase backend. */
-   if (loader_fd_is_kbase(fd))
+   if (loader_fd_is_kbase(fd) || loader_fd_is_kbase_proxy(fd))
       return strdup("panfrost");
 
    driver = loader_get_pci_driver(fd);
