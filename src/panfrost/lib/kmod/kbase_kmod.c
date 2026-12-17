@@ -190,7 +190,7 @@ union kbase_ioctl_mem_import {
 /* What the vendor reserves. Also the only shape the exec zone accepts: adding GPU_WR to
  * KBASE_MEM_FLAGS_EXEC is refused with ENOMEM, and so is dropping GPU_RD -- the zone is for
  * shader code and nothing else. */
-#define KBASE_EXEC_ZONE_PAGES 0x100000ull
+#define KBASE_EXEC_ZONE_PAGES (sizeof(void *) == 4 ? (256ull << 20) / 4096 : 0x100000ull)
 
 /* ---- GPU property stream ------------------------------------------------------------------
  *
@@ -282,10 +282,10 @@ struct kbase_kmod_bo {
    struct pan_kmod_bo base;
    uint64_t gpu_va;
    /* The mapping that FIXES gpu_va for an ordinary (SAME_VA) allocation, and whose lifetime is
-    * the allocation's. NULL for an executable one, whose address comes from the kernel. */
+    * the allocation's. NULL for EXEC_VA / non-SAME_VA BOs, which are freed via MEM_FREE. */
    void *anchor;
    int dmabuf_fd;
-   bool exec;
+   bool mem_free;
 };
 
 struct kbase_kmod_vm {
@@ -315,13 +315,40 @@ kbase_gpuprop_get(const uint8_t *buf, unsigned size, unsigned want, uint64_t dfl
    return dflt;
 }
 
+#if defined(__aarch64__) || (defined(__arm__) && defined(__ARM_ARCH) && __ARM_ARCH >= 7)
+static inline uint64_t
+kbase_read_cntvct(void)
+{
 #if defined(__aarch64__)
-/* Resolve the SoC generic timer frequency (Hz) when CNTFRQ_EL0 reads 0 in EL0. */
+   uint64_t v;
+   __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v) : : "memory");
+   return v;
+#else
+   uint32_t lo, hi;
+   __asm__ volatile("isb\n\tmrrc p15, 1, %0, %1, c14" : "=r"(lo), "=r"(hi) : : "memory");
+   return ((uint64_t)hi << 32) | lo;
+#endif
+}
+
+static inline uint64_t
+kbase_read_cntfrq(void)
+{
+#if defined(__aarch64__)
+   uint64_t freq = 0;
+   __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+   return freq;
+#else
+   uint32_t freq = 0;
+   __asm__ volatile("mrc p15, 0, %0, c14, c0, 0" : "=r"(freq));
+   return freq;
+#endif
+}
+
+/* Resolve the SoC generic timer frequency (Hz) when CNTFRQ reads 0 in EL0. */
 static uint64_t
 kbase_read_timer_freq_hz(void)
 {
-   uint64_t freq = 0;
-   __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+   uint64_t freq = kbase_read_cntfrq();
    if (freq)
       return freq;
 
@@ -340,15 +367,14 @@ kbase_read_timer_freq_hz(void)
       }
    }
 
-   /* Last resort when both CNTFRQ_EL0 and device-tree are unavailable:
-    * calibrate CNTVCT_EL0 against CLOCK_MONOTONIC over 10 ms. */
+   /* Last resort when both CNTFRQ and device-tree are unavailable:
+    * calibrate CNTVCT against CLOCK_MONOTONIC over 10 ms. */
    struct timespec t0, t1, req = {0, 10000000};
-   uint64_t c0, c1;
    clock_gettime(CLOCK_MONOTONIC, &t0);
-   __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(c0) : : "memory");
+   uint64_t c0 = kbase_read_cntvct();
    nanosleep(&req, NULL);
    clock_gettime(CLOCK_MONOTONIC, &t1);
-   __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(c1) : : "memory");
+   uint64_t c1 = kbase_read_cntvct();
 
    int64_t ns = (t1.tv_sec - t0.tv_sec) * 1000000000LL + (t1.tv_nsec - t0.tv_nsec);
    if (ns > 0 && c1 > c0) {
@@ -431,9 +457,9 @@ kbase_kmod_query_props(int fd, struct pan_kmod_dev_props *props)
     * priority kbase has not been asked for would be inventing a capability. */
    props->allowed_group_priorities_mask = PAN_KMOD_GROUP_ALLOW_PRIORITY_MEDIUM;
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) || (defined(__arm__) && defined(__ARM_ARCH) && __ARM_ARCH >= 7)
    /* The GPU's SYSTEM_TIMESTAMP (what a WRITE_VALUE job stores) is the SoC's system counter, the
-    * one the CPU reads as CNTVCT_EL0, so its frequency is CNTFRQ_EL0 and the current value can
+    * one the CPU reads as CNTVCT, so its frequency is CNTFRQ and the current value can
     * be read without the kernel. */
    const uint64_t freq = kbase_read_timer_freq_hz();
    if (freq) {
@@ -683,36 +709,50 @@ kbase_kmod_import_dmabuf_bo(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclus
    }
 
    const uint64_t pages = req.out.va_pages;
-   if (!(req.out.flags & (BASE_MEM_SAME_VA | BASE_MEM_NEED_MMAP)) || pages * 4096 < size) {
-      mesa_loge("kbase: MEM_IMPORT returned flags 0x%" PRIx64 ", %" PRIu64 " pages for %" PRIu64
-                " bytes; only a SAME_VA import is handled",
-                (uint64_t)req.out.flags, pages, size);
-      goto err_free_bo;
+   /* 64-bit kbase returns BASE_MEM_SAME_VA (or NEED_MMAP) with a cookie in out.gpu_va that must
+    * be mmapped to anchor/obtain the GPU VA. 32-bit (arm32_binder64) kbase may drop SAME_VA on
+    * UMM imports and assign a real GPU VA directly without an anchor mmap (freed via MEM_FREE). */
+   const bool needs_mmap = (req.out.flags & (BASE_MEM_SAME_VA | BASE_MEM_NEED_MMAP)) != 0;
+   if (pages * 4096 < size) {
+      mesa_loge("kbase: MEM_IMPORT returned %" PRIu64 " pages for %" PRIu64 " bytes",
+                pages, size);
+      goto err_free_import;
    }
 
-   void *anchor = mmap(NULL, pages * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd,
-                       (off_t)req.out.gpu_va);
-   if (anchor == MAP_FAILED) {
-      mesa_loge("kbase: could not map the imported cookie 0x%" PRIx64 " (err=%d)",
-                (uint64_t)req.out.gpu_va, errno);
-      goto err_free_bo;
+   void *anchor = NULL;
+   if (needs_mmap) {
+      anchor = mmap(NULL, pages * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd,
+                    (off_t)req.out.gpu_va);
+      if (anchor == MAP_FAILED) {
+         mesa_loge("kbase: could not map the imported cookie 0x%" PRIx64 " (err=%d)",
+                   (uint64_t)req.out.gpu_va, errno);
+         goto err_free_import;
+      }
    }
 
    const int exported_fd = own_fd ? fd : fcntl(fd, F_DUPFD_CLOEXEC, 3);
    if (exported_fd < 0) {
       mesa_loge("kbase: could not dup imported dma-buf fd %d (err=%d)", fd, errno);
-      munmap(anchor, pages * 4096);
+      if (anchor)
+         munmap(anchor, pages * 4096);
+      if (!needs_mmap)
+         goto err_free_import;
       goto err_free_bo;
    }
 
-   bo->exec = false;
+   bo->mem_free = !needs_mmap;
    bo->anchor = anchor;
-   bo->gpu_va = (uint64_t)(uintptr_t)anchor;
+   bo->gpu_va = (req.out.flags & BASE_MEM_SAME_VA) ? (uint64_t)(uintptr_t)anchor : req.out.gpu_va;
    bo->dmabuf_fd = exported_fd;
    pan_kmod_bo_init(&bo->base, dev, exclusive_vm, pages * 4096, flags,
                     kbase_dev->next_handle++);
    return &bo->base;
 
+err_free_import:
+   if (!needs_mmap) {
+      struct kbase_ioctl_mem_free free_req = {.gpu_addr = req.out.gpu_va};
+      pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_FREE, &free_req);
+   }
 err_free_bo:
    if (own_fd)
       close(fd);
@@ -764,7 +804,7 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
       return NULL;
    }
 
-   bo->exec = exec;
+   bo->mem_free = exec;
    bo->anchor = NULL;
    bo->dmabuf_fd = -1;
 
@@ -798,7 +838,7 @@ kbase_kmod_bo_free(struct pan_kmod_bo *bo)
 {
    struct kbase_kmod_bo *kbase_bo = container_of(bo, struct kbase_kmod_bo, base);
 
-   if (kbase_bo->exec) {
+   if (kbase_bo->mem_free) {
       struct kbase_ioctl_mem_free req = {.gpu_addr = kbase_bo->gpu_va};
       if (pan_kmod_ioctl(bo->dev->fd, KBASE_IOCTL_MEM_FREE, &req))
          mesa_loge("kbase: MEM_FREE(0x%" PRIx64 ") failed (err=%d)", kbase_bo->gpu_va, errno);
@@ -1726,10 +1766,8 @@ pan_kmod_kbase_submit(struct pan_kmod_dev *dev, const struct pan_kmod_kbase_atom
 static uint64_t
 kbase_kmod_query_timestamp(const struct pan_kmod_dev *dev)
 {
-#if defined(__aarch64__)
-   uint64_t v;
-   __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v) : : "memory");
-   return v;
+#if defined(__aarch64__) || (defined(__arm__) && defined(__ARM_ARCH) && __ARM_ARCH >= 7)
+   return kbase_read_cntvct();
 #else
    return 0;
 #endif
