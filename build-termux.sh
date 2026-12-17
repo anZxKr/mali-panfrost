@@ -1,18 +1,43 @@
 #!/bin/sh
-# Build Panfrost X11 (EGL + GLX DRI3 + Surfaceless) via Mali kbase for ARMv7 Android (Termux)
-# and package it as a Termux arm .deb installing into $PREFIX/lib with dpkg-divert.
+# Build Panfrost X11 (EGL + GLX DRI3 + Surfaceless) via Mali kbase for Android Termux
+# (arm or aarch64) and package it as a Termux .deb installing into $PREFIX/lib with dpkg-divert.
 #
-# usage: ./build-termux-armv7.sh [path-to-android-ndk]
+# usage: TERMUX_ARCH=aarch64 ./build-termux.sh [path-to-android-ndk]
 #   The NDK can also come from ANDROID_NDK_HOME or ANDROID_NDK_ROOT (or $HOME/Android/Sdk/ndk/*).
 #
 # Optional environment overrides:
-#   BUILD_DIR        Build workspace directory (default: build-termux-armv7)
-#   DIST_DIR         Output directory (default: dist-termux-armv7)
+#   TERMUX_ARCH      Target Termux architecture: aarch64 (default) or arm
+#   BUILD_DIR        Build workspace directory (default: build-termux-<arch>)
+#   DIST_DIR         Output directory (default: dist-termux-<arch>)
 #   HOST_BUILD_DIR   Host precomp tools directory (default: build-host)
 #   TERMUX_REPO_BASE Termux APT base URL (default: https://packages-cf.termux.dev/apt)
 set -eu
 
 cd "$(dirname "$0")"
+
+ARCH="${TERMUX_ARCH:-aarch64}"
+case "$ARCH" in
+   aarch64)
+      NDK_TRIPLE="aarch64-linux-android29"
+      MESON_CPU_FAMILY="aarch64"
+      MESON_CPU="aarch64"
+      ARCH_CFLAGS="'-D_FILE_OFFSET_BITS=64'"
+      TERMUX_BIN_ARCH="binary-aarch64"
+      DEB_ARCH="aarch64"
+      ;;
+   arm)
+      NDK_TRIPLE="armv7a-linux-androideabi29"
+      MESON_CPU_FAMILY="arm"
+      MESON_CPU="armv7a"
+      ARCH_CFLAGS="'-D_FILE_OFFSET_BITS=64', '-mfloat-abi=softfp', '-mfpu=neon'"
+      TERMUX_BIN_ARCH="binary-arm"
+      DEB_ARCH="arm"
+      ;;
+   *)
+      echo "error: unsupported TERMUX_ARCH '$ARCH' (use aarch64 or arm)" >&2
+      exit 1
+      ;;
+esac
 
 NDK="${1:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
 if [ -z "$NDK" ] && [ -d "$HOME/Android/Sdk/ndk" ]; then
@@ -29,8 +54,8 @@ case "$(uname -s)" in
 esac
 
 BIN="$NDK/toolchains/llvm/prebuilt/$HOST/bin"
-if [ ! -x "$BIN/armv7a-linux-androideabi29-clang" ]; then
-   echo "error: no API 29 armv7a compiler in $BIN" >&2
+if [ ! -x "$BIN/${NDK_TRIPLE}-clang" ]; then
+   echo "error: compiler $BIN/${NDK_TRIPLE}-clang not found" >&2
    exit 1
 fi
 
@@ -42,10 +67,15 @@ for tool in meson ninja python3 pkg-config flex bison dpkg-deb curl; do
 done
 
 HOSTB="${HOST_BUILD_DIR:-build-host}"
-BUILD="${BUILD_DIR:-build-termux-armv7}"
-DIST="${DIST_DIR:-dist-termux-armv7}"
+BUILD="${BUILD_DIR:-build-termux-$ARCH}"
+DIST="${DIST_DIR:-dist-termux-$ARCH}"
 REPO_BASE="${TERMUX_REPO_BASE:-https://packages-cf.termux.dev/apt}"
 TPREFIX="/data/data/com.termux/files/usr"
+
+case "$BUILD" in
+   /*) BUILD_ABS="$BUILD" ;;
+   *) BUILD_ABS="$PWD/$BUILD" ;;
+esac
 
 # --- stage 1: host precomp tools ---------------------------------------------------------------
 if [ ! -f "$HOSTB/build.ninja" ]; then
@@ -70,29 +100,25 @@ done
 PATH="$PWD/$HOSTB/bin:$PATH"
 export PATH
 
-# --- stage 2: Termux arm X11/GLVND sysroot -----------------------------------------------------
-case "$BUILD" in
-   /*) BUILD_ABS="$BUILD" ;;
-   *) BUILD_ABS="$PWD/$BUILD" ;;
-esac
+# --- stage 2: Termux X11/GLVND sysroot ---------------------------------------------------------
 SYSROOT="$BUILD_ABS/sysroot"
 SYS_USR="$SYSROOT$TPREFIX"
 mkdir -p "$BUILD_ABS/debs" "$SYSROOT" "$DIST"
 
 if [ ! -f "$SYS_USR/lib/pkgconfig/x11.pc" ]; then
-   echo "Staging Termux arm X11 + libglvnd sysroot..."
-   python3 - "$REPO_BASE" "$BUILD_ABS/debs" "$SYSROOT" "$TPREFIX" <<'PY'
+   echo "Staging Termux $DEB_ARCH X11 + libglvnd sysroot..."
+   python3 - "$REPO_BASE" "$BUILD_ABS/debs" "$SYSROOT" "$TPREFIX" "$TERMUX_BIN_ARCH" <<'PY'
 import gzip, os, pathlib, subprocess, sys
 
-repo_base, deb_dir, sysroot, tprefix = sys.argv[1:5]
+repo_base, deb_dir, sysroot, tprefix, bin_arch = sys.argv[1:6]
 wanted = {
     "libandroid-shmem", "libglvnd", "libglvnd-dev",
     "libx11", "libxau", "libxcb", "libxdmcp",
     "libxext", "libxfixes", "libxshmfence", "libxxf86vm", "xorgproto",
 }
 feeds = [
-    ("termux-main", "dists/stable/main/binary-arm/Packages.gz"),
-    ("termux-x11", "dists/x11/main/binary-arm/Packages.gz"),
+    ("termux-main", f"dists/stable/main/{bin_arch}/Packages.gz"),
+    ("termux-x11", f"dists/x11/main/{bin_arch}/Packages.gz"),
 ]
 pkg_urls = {}
 for name, rel in feeds:
@@ -136,19 +162,19 @@ if command -v ccache >/dev/null 2>&1; then
    CC_PREFIX="'ccache', "
 fi
 
-cat > "$BUILD_ABS/android-termux-armv7.ini" <<EOF
+cat > "$BUILD_ABS/android-termux-${ARCH}.ini" <<EOF
 [binaries]
 ar = '$BIN/llvm-ar'
-c = [${CC_PREFIX}'$BIN/armv7a-linux-androideabi29-clang']
-cpp = [${CC_PREFIX}'$BIN/armv7a-linux-androideabi29-clang++']
+c = [${CC_PREFIX}'$BIN/${NDK_TRIPLE}-clang']
+cpp = [${CC_PREFIX}'$BIN/${NDK_TRIPLE}-clang++']
 c_ld = 'lld'
 cpp_ld = 'lld'
 strip = '$BIN/llvm-strip'
 pkg-config = '/usr/bin/pkg-config'
 
 [built-in options]
-c_args = ['-D_FILE_OFFSET_BITS=64', '-mfloat-abi=softfp', '-mfpu=neon']
-cpp_args = ['-D_FILE_OFFSET_BITS=64', '-mfloat-abi=softfp', '-mfpu=neon']
+c_args = [$ARCH_CFLAGS]
+cpp_args = [$ARCH_CFLAGS]
 c_link_args = ['-L$SYS_USR/lib', '-Wl,-rpath,\$ORIGIN:$TPREFIX/lib', '-Wl,--undefined-version', '-llog', '-lsync', '-landroid-shmem']
 cpp_link_args = ['-static-libstdc++', '-L$SYS_USR/lib', '-Wl,-rpath,\$ORIGIN:$TPREFIX/lib', '-Wl,--undefined-version', '-llog', '-lsync', '-landroid-shmem']
 
@@ -158,14 +184,14 @@ needs_exe_wrapper = true
 
 [host_machine]
 system = 'android'
-cpu_family = 'arm'
-cpu = 'armv7a'
+cpu_family = '$MESON_CPU_FAMILY'
+cpu = '$MESON_CPU'
 endian = 'little'
 EOF
 
 if [ ! -f "$BUILD_ABS/mesa-build/build.ninja" ]; then
    meson setup "$BUILD_ABS/mesa-build" \
-      --cross-file "$BUILD_ABS/android-termux-armv7.ini" \
+      --cross-file "$BUILD_ABS/android-termux-${ARCH}.ini" \
       --prefix="$TPREFIX/opt/panfrost-kbase" \
       --buildtype=release \
       -Dplatforms=x11 \
@@ -203,7 +229,7 @@ SRC_LIB="$BUILD_ABS/install$TPREFIX/opt/panfrost-kbase/lib"
 PKG_ROOT="$BUILD_ABS/pkgroot"
 GALLIUM_SO="$(basename "$SRC_LIB"/libgallium-*.so)"
 VER="$(tr -d '[:space:]' < VERSION | sed 's/-devel$//')"
-OUT_DEB="$DIST/panfrost-kbase-mesa_${VER}-1_arm.deb"
+OUT_DEB="$DIST/panfrost-kbase-mesa_${VER}-1_${DEB_ARCH}.deb"
 
 mkdir -p \
    "$PKG_ROOT/DEBIAN" \
@@ -232,12 +258,12 @@ chmod 0644 "$PKG_ROOT$TPREFIX/share/glvnd/egl_vendor.d/00_panfrost_mesa.json"
 INSTALLED_KB="$(du -sk "$PKG_ROOT/data" | awk '{print $1}')"
 cat > "$PKG_ROOT/DEBIAN/control" <<EOF
 Package: panfrost-kbase-mesa
-Architecture: arm
+Architecture: ${DEB_ARCH}
 Installed-Size: ${INSTALLED_KB}
 Maintainer: panfrost-kbase
 Version: ${VER}-1
 Depends: libglvnd, libandroid-shmem, libx11, libxcb, libxext, libxshmfence, libxxf86vm
-Description: Panfrost Gallium3D (EGL + GLX DRI3 + Surfaceless) via Mali kbase for Termux ARMv7 X11
+Description: Panfrost Gallium3D (EGL + GLX DRI3 + Surfaceless) via Mali kbase for Termux ${DEB_ARCH} X11
 EOF
 chmod 0644 "$PKG_ROOT/DEBIAN/control"
 

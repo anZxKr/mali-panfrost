@@ -742,7 +742,7 @@ kbase_kmod_import_dmabuf_bo(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclus
 
    bo->mem_free = !needs_mmap;
    bo->anchor = anchor;
-   bo->gpu_va = (req.out.flags & BASE_MEM_SAME_VA) ? (uint64_t)(uintptr_t)anchor : req.out.gpu_va;
+   bo->gpu_va = needs_mmap ? (uint64_t)(uintptr_t)anchor : req.out.gpu_va;
    bo->dmabuf_fd = exported_fd;
    pan_kmod_bo_init(&bo->base, dev, exclusive_vm, pages * 4096, flags,
                     kbase_dev->next_handle++);
