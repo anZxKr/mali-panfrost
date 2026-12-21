@@ -72,6 +72,13 @@ panfrost_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
    /* Submit all pending jobs */
    panfrost_flush_all_batches(ctx, "Gallium flush");
 
+   /* kbase without kernel dma-buf fences: ensure writes to shared/exported
+    * render targets (e.g. GBM/Wayland compositors) finish before presentation. */
+   if (pan_kmod_dev_is_kbase(dev->kmod.dev) && ctx->kbase_shared_seq) {
+      pan_kmod_kbase_wait_seq(dev->kmod.dev, ctx->kbase_shared_seq);
+      ctx->kbase_shared_seq = 0;
+   }
+
    if (fence) {
       struct pipe_fence_handle *f = panfrost_fence_create(ctx);
       pipe->screen->fence_reference(pipe->screen, fence, NULL);
