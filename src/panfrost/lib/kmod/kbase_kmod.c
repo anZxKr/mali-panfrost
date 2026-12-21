@@ -778,10 +778,13 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
    if (flags & PAN_KMOD_BO_FLAG_EXPORTABLE) {
       if (exec || grow)
          return NULL;
-      int dmabuf_fd = kbase_kmod_alloc_dmabuf_fd(kbase_dev, pages * 4096);
+      /* Add 128 KiB tail headroom so gralloc's 16-row height alignment stays
+       * within the guest dma-buf size during zero-copy scanout (e.g. 720x1062 OSK). */
+      const uint64_t alloc_size = (pages + 32) * 4096;
+      int dmabuf_fd = kbase_kmod_alloc_dmabuf_fd(kbase_dev, alloc_size);
       if (dmabuf_fd < 0)
          return NULL;
-      return kbase_kmod_import_dmabuf_bo(dev, exclusive_vm, dmabuf_fd, pages * 4096, flags, true);
+      return kbase_kmod_import_dmabuf_bo(dev, exclusive_vm, dmabuf_fd, alloc_size, flags, true);
    }
 
    struct kbase_kmod_bo *bo = pan_kmod_dev_alloc(dev, sizeof(*bo));
