@@ -1451,10 +1451,52 @@ kbase_event_thread(void *arg)
          continue;
 
       struct kbase_jd_event ev[16];
-      const ssize_t n = read(kdev->base.fd, ev, sizeof(ev));
-      if (n <= 0 || n % sizeof(struct kbase_jd_event)) {
+      ssize_t n = 0;
+      if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(pfd.revents & POLLIN)) {
+         n = -1;
+         errno = (pfd.revents & POLLNVAL) ? EBADF : EPIPE;
+      } else {
+         n = read(kdev->base.fd, ev, sizeof(ev));
          if (n < 0 && (errno == EAGAIN || errno == EINTR))
             continue;
+      }
+
+      if (n <= 0) {
+         const int err = n < 0 ? errno : 0;
+         struct kbase_sub *aborted[256];
+         unsigned nr_aborted = 0;
+
+         pthread_mutex_lock(&q->lock);
+         if (!q->stop && err)
+            mesa_loge("kbase: event read failed (err=%d); stopping event thread", err);
+         for (unsigned an = 1; an < ARRAY_SIZE(q->owner); an++) {
+            struct kbase_sub *sub = q->owner[an];
+            if (!sub)
+               continue;
+            q->owner[an] = NULL;
+            q->free_atoms++;
+            if (q->last_atom == an)
+               q->last_atom = 0;
+            q->is_fence[an] = false;
+            sub->ok = false;
+            if (--sub->pending == 0)
+               aborted[nr_aborted++] = sub;
+         }
+         q->nr_open_seq = 0;
+         q->in_flight = 0;
+         q->stop = true;
+         pthread_cond_broadcast(&q->cond);
+         pthread_mutex_unlock(&q->lock);
+
+         for (unsigned i = 0; i < nr_aborted; i++) {
+            if (aborted[i]->done)
+               aborted[i]->done(aborted[i]->data, false);
+            free(aborted[i]);
+         }
+         break;
+      }
+
+      if (n % sizeof(struct kbase_jd_event)) {
          mesa_loge("kbase: event read returned %zd, which is not a whole number of records", n);
          continue;
       }
