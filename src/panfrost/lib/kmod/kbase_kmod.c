@@ -1588,10 +1588,10 @@ kbase_queue_finish(struct kbase_kmod_dev *kdev)
    pthread_mutex_destroy(&q->lock);
 }
 
-uint64_t
-pan_kmod_kbase_submit_async(struct pan_kmod_dev *dev, const struct pan_kmod_kbase_atom *atoms,
-                            unsigned nr_atoms, int *fence_fd, pan_kmod_kbase_done_cb done,
-                            void *data)
+static uint64_t
+kbase_submit_async(struct pan_kmod_dev *dev, const struct pan_kmod_kbase_atom *atoms,
+                   unsigned nr_atoms, int *fence_fd, bool force_fence,
+                   pan_kmod_kbase_done_cb done, void *data)
 {
    struct kbase_kmod_dev *kdev = container_of(dev, struct kbase_kmod_dev, base);
    struct kbase_queue *q = &kdev->queue;
@@ -1615,8 +1615,8 @@ pan_kmod_kbase_submit_async(struct pan_kmod_dev *dev, const struct pan_kmod_kbas
       q->thread_started = true;
    }
 
-   const uint64_t seq = q->next_seq++;
-   const bool fence = fence_fd && (nr_atoms || q->last_atom);
+   const uint64_t seq = force_fence ? 0 : q->next_seq++;
+   const bool fence = fence_fd && (force_fence || nr_atoms || q->last_atom);
    const unsigned need = nr_atoms + fence;
 
    if (!need) {
@@ -1696,8 +1696,11 @@ pan_kmod_kbase_submit_async(struct pan_kmod_dev *dev, const struct pan_kmod_kbas
       f->atom_number = real[nr_atoms];
       f->udata[0] = KBASE_ATOM_TAG;
       f->udata[1] = seq;
-      f->pre_dep[0].atom_id = nr_atoms ? real[nr_atoms - 1] : q->last_atom;
-      f->pre_dep[0].dependency_type = KBASE_JD_DEP_ORDER;
+      const uint8_t dep = nr_atoms ? real[nr_atoms - 1] : (force_fence ? 0 : q->last_atom);
+      if (dep) {
+         f->pre_dep[0].atom_id = dep;
+         f->pre_dep[0].dependency_type = KBASE_JD_DEP_ORDER;
+      }
    }
 
    struct kbase_ioctl_job_submit req = {
@@ -1724,12 +1727,29 @@ pan_kmod_kbase_submit_async(struct pan_kmod_dev *dev, const struct pan_kmod_kbas
    if (nr_atoms)
       q->last_atom = real[nr_atoms - 1];
    q->in_flight += split ? 2 : 1;
-   q->open_seq[q->nr_open_seq++] = seq;
+   if (seq)
+      q->open_seq[q->nr_open_seq++] = seq;
    pthread_mutex_unlock(&q->lock);
 
    if (fence_fd)
       *fence_fd = base_fence.fd;
    return seq;
+}
+
+uint64_t
+pan_kmod_kbase_submit_async(struct pan_kmod_dev *dev, const struct pan_kmod_kbase_atom *atoms,
+                            unsigned nr_atoms, int *fence_fd, pan_kmod_kbase_done_cb done,
+                            void *data)
+{
+   return kbase_submit_async(dev, atoms, nr_atoms, fence_fd, false, done, data);
+}
+
+int
+pan_kmod_kbase_signaled_fence_fd(struct pan_kmod_dev *dev)
+{
+   int fd = -1;
+   kbase_submit_async(dev, NULL, 0, &fd, true, NULL, NULL);
+   return fd;
 }
 
 void
