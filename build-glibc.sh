@@ -24,7 +24,7 @@ set -eu
 
 cd "$(dirname "$0")"
 
-for tool in meson ninja python3 pkg-config flex bison tar; do
+for tool in meson ninja python3 pkg-config flex bison zip; do
    if ! command -v "$tool" >/dev/null 2>&1; then
       echo "error: $tool not found in PATH" >&2
       exit 1
@@ -36,7 +36,7 @@ HOSTB="${HOST_BUILD_DIR:-build-host}"
 BUILD="${BUILD_DIR:-build-glibc-linux}"
 DIST="${DIST_DIR:-dist-glibc}"
 CROSS_PREFIX="${CROSS_PREFIX:-aarch64-linux-gnu}"
-TARBALL="$DIST/mali-panfrost-glibc-aarch64.tar.gz"
+ARCHIVE="$DIST/mali-panfrost-glibc-aarch64.zip"
 
 # --- stage 1: host precomp tools (needed so stage 2 stays LLVM-free) --------------------------
 if [ ! -f "$HOSTB/build.ninja" ]; then
@@ -169,8 +169,13 @@ PACK_FILES="libEGL_mesa.so.0.0.0 libEGL_mesa.so.0 libEGL_mesa.so libGLX_mesa.so.
 if [ -f "$DIST/NOTICE.txt" ]; then
    PACK_FILES="$PACK_FILES NOTICE.txt"
 fi
+rm -f "$ARCHIVE"
 # shellcheck disable=SC2086
-tar -C "$DIST" -czf "$TARBALL" $PACK_FILES
+(cd "$DIST" && zip -y -9 -q -r "$(basename "$ARCHIVE")" $PACK_FILES)
+if [ -f install-glibc.sh ]; then
+   cp install-glibc.sh "$DIST/install-glibc.sh"
+   chmod +x "$DIST/install-glibc.sh"
+fi
 
-echo "Packaged: $TARBALL"
+echo "Packaged: $ARCHIVE"
 ls -lh "$DIST"
