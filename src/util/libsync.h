@@ -117,37 +117,6 @@ struct sync_file_info {
 #define SYNC_IOC_FILE_INFO	_IOWR(SYNC_IOC_MAGIC, 4, struct sync_file_info)
 #endif
 
-
-static inline int sync_wait(int fd, int timeout)
-{
-	struct pollfd fds = {0};
-	int ret;
-	struct timespec poll_start, poll_end;
-
-	fds.fd = fd;
-	fds.events = POLLIN;
-
-	do {
-		clock_gettime(CLOCK_MONOTONIC, &poll_start);
-		ret = poll(&fds, 1, timeout);
-		clock_gettime(CLOCK_MONOTONIC, &poll_end);
-		if (ret > 0) {
-			if (fds.revents & (POLLERR | POLLNVAL)) {
-				errno = EINVAL;
-				return -1;
-			}
-			return 0;
-		} else if (ret == 0) {
-			errno = ETIME;
-			return -1;
-		}
-		timeout -= (poll_end.tv_sec - poll_start.tv_sec) * 1000 +
-			(poll_end.tv_nsec - poll_end.tv_nsec) / 1000000;
-	} while (ret == -1 && (errno == EINTR || errno == EAGAIN));
-
-	return ret;
-}
-
 static inline int sync_merge(const char *name, int fd1, int fd2)
 {
 	struct sync_merge_data data = {{0}};
@@ -205,6 +174,40 @@ static inline struct sync_file_info* sync_file_info(int32_t fd)
 }
 
 #endif /* DETECT_OS_ANDROID */
+
+static inline int sync_wait(int fd, int timeout)
+{
+	struct pollfd fds = {0};
+	int ret;
+	struct timespec poll_start, poll_end;
+
+	fds.fd = fd;
+	fds.events = POLLIN;
+
+	do {
+		clock_gettime(CLOCK_MONOTONIC, &poll_start);
+		ret = poll(&fds, 1, timeout);
+		clock_gettime(CLOCK_MONOTONIC, &poll_end);
+		if (ret > 0) {
+			if (fds.revents & (POLLERR | POLLNVAL)) {
+				errno = EINVAL;
+				return -1;
+			}
+			return 0;
+		} else if (ret == 0) {
+			errno = ETIME;
+			return -1;
+		}
+		if (timeout >= 0) {
+			timeout -= (poll_end.tv_sec - poll_start.tv_sec) * 1000 +
+				(poll_end.tv_nsec - poll_start.tv_nsec) / 1000000;
+			if (timeout < 0)
+				timeout = 0;
+		}
+	} while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+
+	return ret;
+}
 
 /* accumulate fd2 into fd1.  If *fd1 is not a valid fd then dup fd2,
  * otherwise sync_merge() and close the old *fd1.  This can be used
