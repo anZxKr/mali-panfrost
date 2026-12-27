@@ -1169,6 +1169,12 @@ loader_dri3_swap_buffers_msc(struct loader_dri3_drawable *draw,
       back->last_swap = draw->send_sbc;
 
       if (!draw->region) {
+         free(xcb_xfixes_query_version_reply(
+            draw->conn,
+            xcb_xfixes_query_version(draw->conn,
+                                     XCB_XFIXES_MAJOR_VERSION,
+                                     XCB_XFIXES_MINOR_VERSION),
+            NULL));
          draw->region = xcb_generate_id(draw->conn);
          xcb_xfixes_create_region(draw->conn, draw->region, 0, NULL);
       }

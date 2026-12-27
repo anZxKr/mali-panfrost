@@ -1120,7 +1120,10 @@ platform_x11_finalize(_EGLDisplay *disp, bool force_zink)
    if (!dri2_create_screen(disp))
       return false;
 
-   if (!dri2_setup_device(disp, disp->Options.ForceSoftware || force_zink)) {
+   const bool is_kbase =
+      dri2_dpy->fd_render_gpu >= 0 && loader_fd_is_kbase(dri2_dpy->fd_render_gpu);
+
+   if (!dri2_setup_device(disp, disp->Options.ForceSoftware || force_zink || is_kbase)) {
       _eglError(EGL_NOT_INITIALIZED, "DRI2: failed to setup EGLDevice");
       return false;
    }
@@ -1142,7 +1145,7 @@ platform_x11_finalize(_EGLDisplay *disp, bool force_zink)
       disp->Extensions.NOK_texture_from_pixmap = EGL_TRUE;
       disp->Extensions.CHROMIUM_sync_control = EGL_TRUE;
 #ifdef HAVE_LIBDRM
-      if (dri2_dpy->multibuffers_available)
+      if (dri2_dpy->multibuffers_available && !is_kbase)
          dri2_set_WL_bind_wayland_display(disp);
 #endif
    }
