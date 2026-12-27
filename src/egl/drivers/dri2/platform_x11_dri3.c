@@ -106,7 +106,7 @@ egl_dri3_flush_drawable(struct loader_dri3_drawable *draw, unsigned flags)
 
    /* kbase dma-bufs (dma-heap/ION) have no kernel dma_resv fence for Xorg,
     * so wait for the submitted GPU work before PresentPixmap. */
-   if (dri2_dpy->fd_render_gpu >= 0 && loader_fd_is_kbase(dri2_dpy->fd_render_gpu)) {
+   if (loader_fd_is_kbase_or_proxy(dri2_dpy->fd_render_gpu)) {
       struct dri_drawable *dri_draw = draw->dri_drawable;
       if (dri_draw && dri_draw->throttle_fence && dri_draw->screen) {
          struct pipe_screen *pscreen = dri_draw->screen->base.screen;

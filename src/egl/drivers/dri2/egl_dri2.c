@@ -845,6 +845,34 @@ dri2_create_screen(_EGLDisplay *disp)
    return EGL_TRUE;
 }
 
+static int
+dri2_open_kbase_proxy_render_fd(void)
+{
+#ifdef HAVE_LIBDRM
+   drmDevicePtr devices[64];
+   const int num_devs = drmGetDevices2(0, devices, ARRAY_SIZE(devices));
+   int proxy_fd = -1;
+
+   for (int i = 0; i < num_devs; i++) {
+      if (proxy_fd < 0 &&
+          (devices[i]->available_nodes & (1 << DRM_NODE_RENDER))) {
+         int fd = loader_open_device(devices[i]->nodes[DRM_NODE_RENDER]);
+         if (fd >= 0) {
+            if (loader_fd_is_kbase_proxy(fd))
+               proxy_fd = fd;
+            else
+               close(fd);
+         }
+      }
+      drmFreeDevice(&devices[i]);
+   }
+
+   return proxy_fd;
+#else
+   return -1;
+#endif
+}
+
 EGLBoolean
 dri2_setup_device(_EGLDisplay *disp, EGLBoolean software)
 {
@@ -859,6 +887,13 @@ dri2_setup_device(_EGLDisplay *disp, EGLBoolean software)
     * not a render node... */
    if (software) {
       render_fd = -1;
+   } else if (loader_fd_is_kbase(dri2_dpy->fd_render_gpu)) {
+      /* /dev/mali0 is not a DRM node; associate the display with a kbase proxy
+       * DRM render node if available so EGL_EXT_device_drm works for Wayland
+       * compositors, falling back to _eglSoftwareDevice when none exists. */
+      render_fd = dri2_open_kbase_proxy_render_fd();
+      if (render_fd < 0)
+         software = EGL_TRUE;
    } else if (loader_is_device_render_capable(dri2_dpy->fd_render_gpu)) {
       render_fd = dri2_dpy->fd_render_gpu;
    } else {
@@ -1673,6 +1708,21 @@ dri2_flush_drawable_for_swapbuffers(_EGLDisplay *disp, _EGLSurface *draw)
 {
    dri2_flush_drawable_for_swapbuffers_flags(disp, draw,
                                              __DRI2_THROTTLE_SWAPBUFFER);
+}
+
+void
+dri2_set_WL_bind_wayland_display(_EGLDisplay *disp)
+{
+#ifdef HAVE_BIND_WL_DISPLAY
+   struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
+
+   /* kbase (/dev/mali0) is not a DRM render node, so wl_drm cannot advertise
+    * a DRM device name for clients; Wayland compositors should use linux-dmabuf. */
+   disp->Extensions.WL_bind_wayland_display =
+      dri2_dpy->fd_render_gpu >= 0 &&
+      !loader_fd_is_kbase_or_proxy(dri2_dpy->fd_render_gpu) &&
+      dri2_dpy->has_dmabuf_import && dri2_dpy->has_dmabuf_export;
+#endif
 }
 
 static EGLBoolean

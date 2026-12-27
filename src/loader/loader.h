@@ -68,6 +68,15 @@ loader_get_driver_for_fd(int fd);
 bool
 loader_fd_is_kbase(int fd);
 
+bool
+loader_fd_is_kbase_proxy(int fd);
+
+static inline bool
+loader_fd_is_kbase_or_proxy(int fd)
+{
+   return fd >= 0 && (loader_fd_is_kbase(fd) || loader_fd_is_kbase_proxy(fd));
+}
+
 void *
 loader_open_driver_lib(const char *driver_name,
                        const char *lib_suffix,

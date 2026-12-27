@@ -1123,7 +1123,7 @@ platform_x11_finalize(_EGLDisplay *disp, bool force_zink)
    const bool is_kbase =
       dri2_dpy->fd_render_gpu >= 0 && loader_fd_is_kbase(dri2_dpy->fd_render_gpu);
 
-   if (!dri2_setup_device(disp, disp->Options.ForceSoftware || force_zink || is_kbase)) {
+   if (!dri2_setup_device(disp, disp->Options.ForceSoftware || force_zink)) {
       _eglError(EGL_NOT_INITIALIZED, "DRI2: failed to setup EGLDevice");
       return false;
    }

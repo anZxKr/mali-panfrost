@@ -1168,6 +1168,16 @@ gbm_dri_surface_destroy(struct gbm_surface *_surf)
    free(surf);
 }
 
+static inline void
+gbm_dri_destroy_configs(const struct dri_config **configs)
+{
+   if (!configs)
+      return;
+   for (unsigned i = 0; configs[i]; i++)
+      free((struct dri_config *) configs[i]);
+   free(configs);
+}
+
 static void
 dri_destroy(struct gbm_device *gbm)
 {
@@ -1177,7 +1187,7 @@ dri_destroy(struct gbm_device *gbm)
       driDestroyContext(dri->context);
 
    driDestroyScreen(dri->screen);
-   driDestroyConfigs(dri->driver_configs);
+   gbm_dri_destroy_configs(dri->driver_configs);
    free(dri->driver_name);
 
    free(dri);

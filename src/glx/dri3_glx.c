@@ -136,7 +136,7 @@ glx_dri3_wait_kbase_fence(struct loader_dri3_drawable *draw)
    struct dri3_screen *psc =
       priv ? (struct dri3_screen *) priv->base.psc : NULL;
 
-   if (!psc || psc->fd_render_gpu < 0 || !loader_fd_is_kbase(psc->fd_render_gpu))
+   if (!psc || !loader_fd_is_kbase_or_proxy(psc->fd_render_gpu))
       return;
 
    struct dri_drawable *dri_draw = draw->dri_drawable;

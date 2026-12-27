@@ -269,6 +269,19 @@ surfaceless_probe_kbase_node(_EGLDisplay *disp)
       return false;
    }
 
+   if (!_eglHasAttrib(disp, EGL_DEVICE_EXT) && !dri2_setup_device(disp, false)) {
+      _eglLog(_EGL_WARNING, "surfaceless: failed to setup EGLDevice for %s", node);
+      driDestroyScreen(dri2_dpy->dri_screen_render_gpu);
+      dri2_dpy->dri_screen_render_gpu = NULL;
+      dri2_dpy->dri_screen_display_gpu = NULL;
+      dri2_dpy->own_dri_screen = false;
+      free(dri2_dpy->driver_name);
+      dri2_dpy->driver_name = NULL;
+      close(dri2_dpy->fd_render_gpu);
+      dri2_dpy->fd_render_gpu = -1;
+      return false;
+   }
+
    _eglLog(_EGL_INFO, "surfaceless: %s screen up on %s", dri2_dpy->driver_name, node);
    return true;
 }
