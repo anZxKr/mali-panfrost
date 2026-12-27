@@ -21,10 +21,14 @@
  * OF THIS SOFTWARE.
  */
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <string.h>
+#ifdef __linux__
+#include <sys/xattr.h>
+#endif
 
 #include <X11/xshmfence.h>
 #include <xcb/xcb.h>
@@ -61,6 +65,32 @@ static struct loader_dri3_blit_context blit_context = {
 
 static void
 dri3_flush_present_events(struct loader_dri3_drawable *draw);
+
+static int
+dri3_alloc_shm_fence(xcb_connection_t *conn)
+{
+   int fence_fd = xshmfence_alloc_shm();
+#ifdef __linux__
+   if (fence_fd < 0 || access("/dev/mali0", F_OK) != 0 ||
+       getenv("WAYLAND_DISPLAY") || getenv("ANLAND"))
+      return fence_fd;
+
+   xcb_query_extension_reply_t *xwl_reply =
+      xcb_query_extension_reply(conn,
+                                xcb_query_extension(conn, 8, "XWAYLAND"),
+                                NULL);
+   bool is_xwayland = xwl_reply && xwl_reply->present;
+   free(xwl_reply);
+
+   if (!is_xwayland) {
+      static const char ctx[] = "u:object_r:appdomain_tmpfs:s0";
+      int saved_errno = errno;
+      (void)fsetxattr(fence_fd, "security.selinux", ctx, sizeof(ctx), 0);
+      errno = saved_errno;
+   }
+#endif
+   return fence_fd;
+}
 
 static struct loader_dri3_buffer *
 dri3_find_back_alloc(struct loader_dri3_drawable *draw);
@@ -1439,7 +1469,7 @@ dri3_alloc_render_buffer(struct loader_dri3_drawable *draw, unsigned int fourcc,
     * prepare to send that to the X server
     */
 
-   fence_fd = xshmfence_alloc_shm();
+   fence_fd = dri3_alloc_shm_fence(draw->conn);
    if (fence_fd < 0)
       return NULL;
 
@@ -1973,7 +2003,7 @@ dri3_get_pixmap_buffer(struct dri_drawable *driDrawable, unsigned int fourcc,
    if (!buffer)
       goto no_buffer;
 
-   fence_fd = xshmfence_alloc_shm();
+   fence_fd = dri3_alloc_shm_fence(draw->conn);
    if (fence_fd < 0)
       goto no_fence;
    shm_fence = xshmfence_map_shm(fence_fd);
