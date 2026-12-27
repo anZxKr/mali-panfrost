@@ -257,8 +257,14 @@ jm_submit_batch_kbase(struct panfrost_batch *batch, bool has_draws, bool has_fra
    pan_bo_access *flags = util_dynarray_begin(&batch->bos);
    unsigned end_bo = util_dynarray_num_elements(&batch->bos, pan_bo_access);
    for (unsigned i = 0; i < end_bo; ++i) {
-      if (flags[i])
-         jm_kbase_track_bo(pan_lookup_bo(dev, i), flags[i], seq);
+      if (flags[i]) {
+         struct panfrost_bo *bo = pan_lookup_bo(dev, i);
+         jm_kbase_track_bo(bo, flags[i], seq);
+         if ((flags[i] & PAN_BO_ACCESS_WRITE) &&
+             (bo->flags & (PAN_BO_SHARED | PAN_BO_SHAREABLE)) &&
+             seq > ctx->kbase_shared_seq)
+            ctx->kbase_shared_seq = seq;
+      }
    }
    util_dynarray_foreach(&batch->pool.bos, struct panfrost_bo *, bo)
       jm_kbase_track_bo(*bo, PAN_BO_ACCESS_RW, seq);

@@ -72,6 +72,9 @@ uint64_t pan_kmod_kbase_submit_async(struct pan_kmod_dev *dev,
                                      const struct pan_kmod_kbase_atom *atoms, unsigned nr_atoms,
                                      int *fence_fd, pan_kmod_kbase_done_cb done, void *data);
 
+/* Export a standalone already-signaled sync_file fd (caller owns it, or -1 on failure). */
+int pan_kmod_kbase_signaled_fence_fd(struct pan_kmod_dev *dev);
+
 /* Wait until submission seq, and every one before it, has completed and run its callback. 0
  * waits for everything submitted so far. */
 void pan_kmod_kbase_wait_seq(struct pan_kmod_dev *dev, uint64_t seq);

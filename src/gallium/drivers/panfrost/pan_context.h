@@ -258,6 +258,8 @@ struct panfrost_context {
 
    /* kbase: the last submission of this context, which its fences wait for. */
    uint64_t kbase_seq;
+   /* kbase: the last submission on this context that wrote a shared/exportable BO. */
+   uint64_t kbase_shared_seq;
    uint32_t in_sync_obj;
 
    union {

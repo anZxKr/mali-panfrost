@@ -104,10 +104,12 @@ panfrost_fence_get_fd(struct pipe_screen *screen, struct pipe_fence_handle *f)
    if (is_kbase(dev)) {
       if (f->sync_fd >= 0)
          return os_dupfd_cloexec(f->sync_fd);
-      if (f->signaled || pan_kmod_kbase_wait_seq_timeout(dev->kmod.dev, f->kbase_seq, 0))
-         return -1;
-      /* A fence-trigger atom behind everything submitted so far, which includes f's work. */
-      pan_kmod_kbase_submit_async(dev->kmod.dev, NULL, 0, &fd, NULL, NULL);
+      if (!f->signaled && !pan_kmod_kbase_wait_seq_timeout(dev->kmod.dev, f->kbase_seq, 0))
+         pan_kmod_kbase_submit_async(dev->kmod.dev, NULL, 0, &fd, NULL, NULL);
+      /* Export a standalone signaled sync_file when already complete rather than -1,
+       * which eglDupNativeFenceFDANDROID rejects as EGL_BAD_PARAMETER. */
+      if (fd < 0)
+         fd = pan_kmod_kbase_signaled_fence_fd(dev->kmod.dev);
       return fd;
    }
 

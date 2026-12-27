@@ -580,6 +580,9 @@ panfrost_bo_export(struct panfrost_bo *bo)
 {
    PAN_TRACE_FUNC(PAN_TRACE_GL_BO);
 
+   if (pan_kmod_dev_is_kbase(bo->dev->kmod.dev) && bo->kbase_seq)
+      pan_kmod_kbase_wait_seq(bo->dev->kmod.dev, bo->kbase_seq);
+
    int ret = pan_kmod_bo_export(bo->kmod_bo);
    if (ret >= 0)
       bo->flags |= PAN_BO_SHARED;
