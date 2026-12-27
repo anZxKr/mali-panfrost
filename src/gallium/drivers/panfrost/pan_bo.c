@@ -48,6 +48,8 @@ to_kmod_bo_flags(uint32_t flags)
       kmod_bo_flags |= PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT;
    if (flags & PAN_BO_INVISIBLE)
       kmod_bo_flags |= PAN_KMOD_BO_FLAG_NO_MMAP;
+   if (flags & PAN_BO_SHAREABLE)
+      kmod_bo_flags |= PAN_KMOD_BO_FLAG_EXPORTABLE;
 
    return kmod_bo_flags;
 }
@@ -290,7 +292,8 @@ panfrost_bo_cache_put(struct panfrost_bo *bo)
 {
    struct panfrost_device *dev = bo->dev;
 
-   if (bo->flags & PAN_BO_SHARED || dev->debug & PAN_DBG_NO_CACHE)
+   if (bo->flags & (PAN_BO_SHARED | PAN_BO_SHAREABLE) ||
+       dev->debug & PAN_DBG_NO_CACHE)
       return false;
 
    /* Must be first */

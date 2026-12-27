@@ -703,9 +703,12 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
    struct panfrost_device *dev = &screen->dev;
 
    /* kbase is not DRM, so DRM_CAP_PRIME above came back empty or failed. Its memory can import a
-    * dma-buf (window buffers from gralloc) but not export one. */
-   if (pan_kmod_dev_is_kbase(dev->kmod.dev))
+    * dma-buf and, when dma-heap or ION is available, allocate & export shareable dma-bufs. */
+   if (pan_kmod_dev_is_kbase(dev->kmod.dev)) {
       caps->dmabuf = DRM_PRIME_CAP_IMPORT;
+      if (pan_kmod_kbase_can_export(dev->kmod.dev))
+         caps->dmabuf |= DRM_PRIME_CAP_EXPORT;
+   }
 
    /* Our GL 3.x implementation is WIP */
    /* On kbase (Android phones) the GL 3.3 work is the point: turn it on there. */
