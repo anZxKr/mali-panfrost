@@ -47,6 +47,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include "dri_screen.h"
+#include "dri_drawable.h"
 
 #ifdef HAVE_WAYLAND_PLATFORM
 #include "linux-dmabuf-unstable-v1-client-protocol.h"
@@ -1711,6 +1712,22 @@ dri2_flush_drawable_for_swapbuffers(_EGLDisplay *disp, _EGLSurface *draw)
 }
 
 void
+dri2_wait_kbase_fence(_EGLDisplay *disp, struct dri_drawable *dri_draw)
+{
+   struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
+
+   /* kbase dma-bufs (dma-heap/ION) carry no kernel dma_resv fence for the
+    * display server or compositor, so wait on the GPU work before submit. */
+   if (loader_fd_is_kbase_or_proxy(dri2_dpy->fd_render_gpu) &&
+       dri_draw && dri_draw->throttle_fence && dri_draw->screen) {
+      struct pipe_screen *pscreen = dri_draw->screen->base.screen;
+      pscreen->fence_finish(pscreen, NULL, dri_draw->throttle_fence,
+                            OS_TIMEOUT_INFINITE);
+      pscreen->fence_reference(pscreen, &dri_draw->throttle_fence, NULL);
+   }
+}
+
+void
 dri2_set_WL_bind_wayland_display(_EGLDisplay *disp)
 {
 #ifdef HAVE_BIND_WL_DISPLAY
@@ -2782,7 +2799,7 @@ dri2_bind_wayland_display_wl(_EGLDisplay *disp, struct wl_display *wl_dpy)
       goto fail;
 
    device_name = drmGetRenderDeviceNameFromFd(dri2_dpy->fd_render_gpu);
-   if (!device_name)
+   if (!device_name && dri2_dpy->device_name)
       device_name = strdup(dri2_dpy->device_name);
    if (!device_name)
       goto fail;

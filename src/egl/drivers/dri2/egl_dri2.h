@@ -608,6 +608,9 @@ dri2_flush_drawable_for_swapbuffers_flags(
 void
 dri2_flush_drawable_for_swapbuffers(_EGLDisplay *disp, _EGLSurface *draw);
 
+void
+dri2_wait_kbase_fence(_EGLDisplay *disp, struct dri_drawable *dri_draw);
+
 const struct dri_config *
 dri2_get_dri_config(struct dri2_egl_config *conf, EGLint surface_type,
                     EGLenum colorspace);
